@@ -105,7 +105,8 @@ class SyncService : Service(), BridgeListener {
     private fun startBridge(prefs: Prefs) {
         started = true
         val dir = filesDir.absolutePath
-        val peer = prefs.peerId
+        // 逗号分隔的多台电脑：Rust 侧按顺序试，一台连不上自动换下一台
+        val peer = prefs.connectionPeers().joinToString(",")
         val relay = prefs.relay
         // 建端点会阻塞几秒（等 relay online），不能占主线程
         Thread({
@@ -119,6 +120,9 @@ class SyncService : Service(), BridgeListener {
             }
         }, "bridge-start").start()
     }
+
+    /** 当前目标电脑的 id：给时间线条目打上归属，多台电脑的 seq 才不会互相覆盖 */
+    private fun peerKey(): String = runCatching { Native.nativePeerId() }.getOrDefault("")
 
     /** 电脑端要显示的设备名：厂商 + 型号，去掉「小米 小米15」这种重复前缀。 */
     private fun deviceName(): String {
@@ -135,7 +139,7 @@ class SyncService : Service(), BridgeListener {
 
     override fun onClipText(seq: Long, text: String) {
         BridgeState.lastSeq.value = seq
-        BridgeState.push(ClipItem(seq = seq, text = text))
+        BridgeState.push(ClipItem(seq = seq, text = text, peer = peerKey()))
         Notifier.showText(this, seq, text)
     }
 
@@ -152,7 +156,7 @@ class SyncService : Service(), BridgeListener {
 
     override fun onImage(seq: Long, path: String, w: Long, h: Long) {
         BridgeState.lastSeq.value = seq
-        BridgeState.pushImage(path, w.toInt(), h.toInt(), outgoing = false)
+        BridgeState.pushImage(path, w.toInt(), h.toInt(), outgoing = false, peer = peerKey())
         Notifier.showText(this, seq, "图片 ${w}×${h} · 已存到手机")
     }
 
@@ -166,6 +170,7 @@ class SyncService : Service(), BridgeListener {
             list += ClipItem(
                 seq = row.getLong(0),
                 text = row.getString(1),
+                peer = peerKey(),
                 // 电脑侧给的是秒级 mtime
                 ts = row.optLong(2, 0L) * 1000L
             )

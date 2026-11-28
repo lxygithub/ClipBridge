@@ -6,7 +6,7 @@
 //! - 断线由 supervisor 循环重连（3s 退避），重连后发 HELLO 带本地 acked_seq，触发补发。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -84,7 +84,10 @@ struct Session {
     vm: JavaVM,
     cb: GlobalRef,
     dir: PathBuf,
-    peer: String,
+    /// 配对过的电脑列表（可多台）：连着哪台在线就用哪台，都不在线时轮流试。
+    peers: Vec<String>,
+    /// 当前正在试/已连上的那台在 `peers` 里的下标
+    peer_idx: AtomicUsize,
     relay: String,
     /// 本机显示名（HELLO 里带给电脑识别用）
     device: String,
@@ -236,11 +239,39 @@ impl Session {
         let _ = std::fs::write(self.dir.join("last_seq"), seq.to_string());
     }
 
+    /// 当前目标电脑的 EndpointId。
+    fn peer_now(&self) -> String {
+        if self.peers.is_empty() {
+            return String::new();
+        }
+        let i = self.peer_idx.load(Ordering::Relaxed) % self.peers.len();
+        self.peers[i].clone()
+    }
+
+    /// 换下一台电脑试；返回新目标（只有一台时会原地重试）。
+    fn rotate_peer(&self) -> String {
+        if self.peers.len() > 1 {
+            let next = self.peer_idx.load(Ordering::Relaxed).wrapping_add(1);
+            self.peer_idx.store(next, Ordering::Relaxed);
+            // 换目标了，电脑名也要清掉，等新的 HELLO 再填
+            *PEER_NAME.lock().unwrap() = String::new();
+        }
+        self.peer_now()
+    }
+
+    /// 地址缓存按电脑分开存：多台电脑的 IP/relay 不能混在一起，否则会互相当成失效地址。
+    fn addrs_path(&self) -> PathBuf {
+        let peer = self.peer_now();
+        let tag = &peer[..peer.len().min(8)];
+        self.dir.join(format!("peer_addrs_{tag}.json"))
+    }
+
     async fn connect_once(&self) -> Result<Connection> {
         // 先带上一批「上次连成功时记下来的地址」：能跳过 DNS/pkarr 发现就直接连，
         // 同一局域网里这一步能把重连从「看运气」变成「必成」。
         let cached = self.cached_addrs();
-        let addr = net::parse_peer_extra(&self.peer, &self.relay, &cached)?;
+        let peer = self.peer_now();
+        let addr = net::parse_peer_extra(&peer, &self.relay, &cached)?;
         // 连接一定要有上限：没有超时的 connect 会在弱中继/待机断网时一挂几分钟，
         // supervisor 就卡在这里不动，看起来就是「手机一直在连、电脑端一直收不到」。
         tokio::time::timeout(Duration::from_secs(12), self.ep.connect(addr, ALPN))
@@ -251,7 +282,7 @@ impl Session {
 
     /// 上次连成功时的对端地址缓存（`files/peer_addrs.json`）。
     fn cached_addrs(&self) -> Vec<String> {
-        let raw = std::fs::read_to_string(self.dir.join("peer_addrs.json")).unwrap_or_default();
+        let raw = std::fs::read_to_string(self.addrs_path()).unwrap_or_default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return Vec::new();
         };
@@ -271,6 +302,8 @@ impl Session {
 
     /// 把过期的地址缓存删掉，下一次连接回到 DNS / pkarr 发现。
     fn drop_addrs(&self) {
+        let _ = std::fs::remove_file(self.addrs_path());
+        // 老的单一缓存文件（单机时代留下的）也顺手清掉，别让旧地址一直干扰
         let _ = std::fs::remove_file(self.dir.join("peer_addrs.json"));
     }
 
@@ -299,7 +332,7 @@ impl Session {
             return;
         }
         let json = serde_json::json!({ "relay": relay, "ips": ips });
-        let _ = std::fs::write(self.dir.join("peer_addrs.json"), json.to_string());
+        let _ = std::fs::write(self.addrs_path(), json.to_string());
     }
 
     /// 连上后先发 HELLO（带已确认 seq + 本机名），让 Windows 补发错过的条目、
@@ -772,6 +805,7 @@ async fn supervise(sess: Arc<Session>) {
             Ok(conn) => {
                 log_line(&sess.dir, "connect: ok");
                 sess.save_addrs(&conn);
+                let _ = std::fs::write(sess.dir.join("last_peer"), sess.peer_now());
                 fails = 0;
                 if let Err(err) = sess.hello(&conn).await {
                     eprintln!("[jni] hello failed: {err:#}");
@@ -790,6 +824,15 @@ async fn supervise(sess: Arc<Session>) {
                     sess.drop_addrs();
                     log_line(&sess.dir, "connect: stale addrs dropped, fallback to discovery");
                     fails = 0;
+                    // 多台电脑：这台一直连不上就换下一台；只有一台时等于原地重试
+                    if sess.peers.len() > 1 {
+                        let next = sess.rotate_peer();
+                        log_line(
+                            &sess.dir,
+                            &format!("peer: switch to {}", &next[..next.len().min(8)]),
+                        );
+                        sess.state("connecting");
+                    }
                 }
                 false
             }
@@ -1017,7 +1060,26 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStart(
     listener: JObject,
 ) -> jboolean {
     let dir_s = jstring_to_string(&mut env, &dir);
-    let peer_s = jstring_to_string(&mut env, &peer);
+    // 支持多台电脑：逗号分隔的 EndpointId 列表（第一台优先）
+    let peer_raw = jstring_to_string(&mut env, &peer);
+    let peers: Vec<String> = peer_raw
+        .split([',', ';', '\n'])
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    // 上次连成功的那台放最前面：换电脑/重装后第一次连也不至于先白等一轮超时
+    let peers = {
+        let mut list = peers;
+        if let Ok(last) = std::fs::read_to_string(PathBuf::from(&dir_s).join("last_peer")) {
+            let last = last.trim().to_string();
+            if let Some(i) = list.iter().position(|x| *x == last) {
+                let p = list.remove(i);
+                list.insert(0, p);
+            }
+        }
+        list
+    };
+    let peer_s = peers.first().cloned().unwrap_or_default();
     let relay_s = jstring_to_string(&mut env, &relay);
     let device_s = jstring_to_string(&mut env, &device);
     if peer_s.trim().is_empty() {
@@ -1071,7 +1133,8 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStart(
         vm,
         cb,
         dir: dir_path.clone(),
-        peer: peer_s,
+        peers,
+        peer_idx: AtomicUsize::new(0),
         relay: relay_s,
         device: device_s,
         gen,
@@ -1137,7 +1200,7 @@ async fn diag_loop(sess: Arc<Session>) {
     }
 
     // 对端（电脑）发布了哪些候选地址：同时能看出自己有没有被对端当成直连目标
-    if let Ok(peer_id) = sess.peer.parse::<iroh::EndpointId>() {
+    if let Ok(peer_id) = sess.peer_now().parse::<iroh::EndpointId>() {
         if let Some(info) = sess.ep.remote_info(peer_id).await {
             let addrs: Vec<String> = info.addrs().map(|a| format!("{:?}", a.addr())).collect();
             text.push_str(&format!("peer_addrs={}\n", addrs.join(", ")));
@@ -1387,6 +1450,22 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeListFiles(
     rows.truncate(200);
     let json = serde_json::Value::Array(rows).to_string();
     match env.new_string(json) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `Native.peerId()`：当前正在连/已连上的那台电脑的 EndpointId（多台电脑时用来给历史分命名空间）。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativePeerId(
+    mut env: JNIEnv,
+    _class: JObject,
+) -> jstring {
+    let id = match slot().lock().unwrap().as_ref() {
+        Some(s) => s.peer_now(),
+        None => String::new(),
+    };
+    match env.new_string(id) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }

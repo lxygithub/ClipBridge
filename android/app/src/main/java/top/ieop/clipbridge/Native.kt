@@ -49,6 +49,9 @@ object Native {
 
     /** 电脑的显示名（来自电脑发的 HELLO），没连过就是空串 */
     external fun nativePeerName(): String
+
+    /** 当前目标电脑的 EndpointId（多台电脑时给历史打命名空间，避免两台的 seq 撞在一起） */
+    external fun nativePeerId(): String
 }
 
 /** Rust 侧通过 JNI 回调这些方法，方法名与签名必须保持一致。 */

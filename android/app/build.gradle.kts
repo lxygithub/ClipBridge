@@ -15,12 +15,12 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        // 预置电脑端 EndpointId：装完即配对，不需要手动抄一串 hex。
-        // 可用 -Pclipbridge.peer=<id> 覆盖（打包给别人用时不带这个默认值）。
+        // 预置电脑端 EndpointId（逗号分隔，可多台）：装完即配对，不用手抄 hex。
+        // 可用 -Pclipbridge.peers=<id,id> 覆盖（打包给别人时留空）。
         buildConfigField(
             "String",
-            "DEFAULT_PEER_ID",
-            "\"${project.findProperty("clipbridge.peer") ?: "47127edd3a351b5dd3d922fce9cd7a2d3c86620cb6eb0b35f1805f2c88b7751c"}\""
+            "DEFAULT_PEERS",
+            "\"${project.findProperty("clipbridge.peers") ?: "6304b32c30c7506ede97bfb4378dabb8fa0ce388b46508636256d76ca4ab9c6e,47127edd3a351b5dd3d922fce9cd7a2d3c86620cb6eb0b35f1805f2c88b7751c"}\""
         )
     }
 

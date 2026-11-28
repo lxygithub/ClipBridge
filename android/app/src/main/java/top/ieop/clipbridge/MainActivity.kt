@@ -317,7 +317,7 @@ private fun ChannelScreen(
                 }
             } else {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                    items(items, key = { "${it.seq}-${it.ts}" }) { item ->
+                    items(items, key = { "${it.peer}-${it.seq}-${it.ts}" }) { item ->
                         TimelineRow(
                             item = item,
                             peer = pcName,
@@ -717,7 +717,7 @@ private fun SettingsDialog(
             Column {
                 // M4 多机配对：配对过的电脑一键切，不必每次重新粘 64 位 id
                 if (peers.isNotEmpty()) {
-                    Text("已配对 · ${peers.size}", color = Palette.faint, fontSize = 9.sp, letterSpacing = 1.2.sp)
+                    Text("已配对 · ${peers.size} 台（连不上的自动跳过）", color = Palette.faint, fontSize = 9.sp, letterSpacing = 1.2.sp)
                     Spacer(Modifier.height(6.dp))
                     peers.forEach { p ->
                         val current = p.id == defaultPeer

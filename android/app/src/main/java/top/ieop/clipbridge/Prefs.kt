@@ -14,8 +14,26 @@ class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
 
     var peerId: String
-        get() = sp.getString(KEY_PEER, "").orEmpty().ifBlank { BuildConfig.DEFAULT_PEER_ID }
+        get() = sp.getString(KEY_PEER, "").orEmpty().ifBlank { defaultPeers().firstOrNull().orEmpty() }
         set(v) = sp.edit().putString(KEY_PEER, v.trim()).apply()
+
+    /** 出厂预置的一批电脑（BuildConfig，逗号分隔）。 */
+    fun defaultPeers(): List<String> = BuildConfig.DEFAULT_PEERS
+        .split(',', ';', '\n')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+
+    /**
+     * 这次连接要尝试的全部电脑：当前选中的那台优先，然后是出厂预置，最后是配对过的。
+     * Rust 侧按顺序试，一台连不上就换下一台——换电脑用不必手动改配对。
+     */
+    fun connectionPeers(): List<String> {
+        val out = LinkedHashSet<String>()
+        sp.getString(KEY_PEER, "").orEmpty().trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        defaultPeers().forEach { out.add(it) }
+        knownPeers().forEach { out.add(it.id) }
+        return out.toList()
+    }
 
     /**
      * 固定 relay。留空 = 交给 iroh 默认地图自动挑（推荐）。

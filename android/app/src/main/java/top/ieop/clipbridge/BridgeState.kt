@@ -20,7 +20,9 @@ data class ClipItem(
     val filePath: String? = null,
     val fileSize: Long = 0L,
     /** 这条是文件（不是文本/图片）；发出去的文件没有本地路径，靠它区分 */
-    val isFile: Boolean = false
+    val isFile: Boolean = false,
+    /** 来自哪台电脑（EndpointId）。多台电脑共用一条时间线，seq 各自独立，靠它区分。 */
+    val peer: String = ""
 )
 
 object BridgeState {
@@ -72,7 +74,8 @@ object BridgeState {
                     imageH = o.optInt("imageH", 0),
                     filePath = fpath?.takeIf { File(it).exists() },
                     fileSize = o.optLong("fileSize", 0),
-                    isFile = o.optBoolean("isFile", false)
+                    isFile = o.optBoolean("isFile", false),
+                    peer = o.optString("peer")
                 )
             }
             items.value = list.take(200)
@@ -96,6 +99,7 @@ object BridgeState {
                     }
                     it.filePath?.let { p -> put("filePath", p) }
                     if (it.isFile) put("isFile", true)
+                    if (it.peer.isNotEmpty()) put("peer", it.peer)
                     if (it.fileSize > 0) put("fileSize", it.fileSize)
                 })
             }
@@ -116,13 +120,14 @@ object BridgeState {
      */
     fun pushHistory(list: List<ClipItem>) {
         if (list.isEmpty()) return
-        val merged = LinkedHashMap<Long, ClipItem>()
+        // 多台电脑的 seq 是一套独立编号，合并键必须是「电脑 + seq」，否则换电脑会把另一台的条目覆盖掉
+        val merged = LinkedHashMap<String, ClipItem>()
         for (it in items.value) {
-            if (it.seq > 0) merged[it.seq] = it
+            if (it.seq > 0) merged["${it.peer}|${it.seq}"] = it
         }
         for (it in list) {
             // 文本以电脑侧为准（本地那条可能是没落盘的半截）
-            merged[it.seq] = it
+            merged["${it.peer}|${it.seq}"] = it
         }
         val localOnly = items.value.filter { it.seq <= 0L || it.imagePath != null }
         val sorted = (merged.values + localOnly)
@@ -138,10 +143,11 @@ object BridgeState {
     }
 
     /** 图片条目：`path` 是本地 PNG（收到的落 inbox，发出去的落 sent_images）。 */
-    fun pushImage(path: String, w: Int, h: Int, outgoing: Boolean) {
+    fun pushImage(path: String, w: Int, h: Int, outgoing: Boolean, peer: String = "") {
         push(
             ClipItem(
                 seq = 0,
+                peer = peer,
                 text = "图片 · ${w}×${h}",
                 outgoing = outgoing,
                 imagePath = path,
