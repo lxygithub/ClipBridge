@@ -85,7 +85,8 @@ struct Session {
     cb: GlobalRef,
     dir: PathBuf,
     /// 配对过的电脑列表（可多台）：连着哪台在线就用哪台，都不在线时轮流试。
-    peers: Vec<String>,
+    /// 用户在手机上手动挑了某台之后，这里就只剩那一台（= 只连它，不再偷偷换）。
+    peers: Mutex<Vec<String>>,
     /// 当前正在试/已连上的那台在 `peers` 里的下标
     peer_idx: AtomicUsize,
     relay: String,
@@ -241,16 +242,50 @@ impl Session {
 
     /// 当前目标电脑的 EndpointId。
     fn peer_now(&self) -> String {
-        if self.peers.is_empty() {
+        let list = self.peers.lock().unwrap();
+        if list.is_empty() {
             return String::new();
         }
-        let i = self.peer_idx.load(Ordering::Relaxed) % self.peers.len();
-        self.peers[i].clone()
+        let i = self.peer_idx.load(Ordering::Relaxed) % list.len();
+        list[i].clone()
+    }
+
+    fn peer_count(&self) -> usize {
+        self.peers.lock().unwrap().len()
+    }
+
+    /// 用户手动选了一台：列表只留它，并踢掉现有连接让 supervise 立刻改拨这台。
+    /// 返回是否真的换了目标（id 非法时什么都不做）。
+    fn select_peer(&self, id: &str) -> bool {
+        let id = id.trim().to_string();
+        if id.is_empty() || id.parse::<iroh::EndpointId>().is_err() {
+            return false;
+        }
+        {
+            let mut list = self.peers.lock().unwrap();
+            if list.len() == 1 && list[0] == id {
+                // 已经是唯一目标：不用重启连接，顶多手工催一次重连
+                drop(list);
+                self.peer_idx.store(0, Ordering::Relaxed);
+                return true;
+            }
+            *list = vec![id.clone()];
+        }
+        self.peer_idx.store(0, Ordering::Relaxed);
+        *PEER_NAME.lock().unwrap() = String::new();
+        let _ = std::fs::write(self.dir.join("last_peer"), &id);
+        // 旧连接攥着的是别的电脑，直接掐掉
+        let old = self.conn.lock().unwrap().take();
+        if let Some(c) = old {
+            c.close(0u32.into(), b"switch-peer");
+        }
+        self.state("disconnected");
+        true
     }
 
     /// 换下一台电脑试；返回新目标（只有一台时会原地重试）。
     fn rotate_peer(&self) -> String {
-        if self.peers.len() > 1 {
+        if self.peer_count() > 1 {
             let next = self.peer_idx.load(Ordering::Relaxed).wrapping_add(1);
             self.peer_idx.store(next, Ordering::Relaxed);
             // 换目标了，电脑名也要清掉，等新的 HELLO 再填
@@ -825,7 +860,7 @@ async fn supervise(sess: Arc<Session>) {
                     log_line(&sess.dir, "connect: stale addrs dropped, fallback to discovery");
                     fails = 0;
                     // 多台电脑：这台一直连不上就换下一台；只有一台时等于原地重试
-                    if sess.peers.len() > 1 {
+                    if sess.peer_count() > 1 {
                         let next = sess.rotate_peer();
                         log_line(
                             &sess.dir,
@@ -1133,7 +1168,7 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStart(
         vm,
         cb,
         dir: dir_path.clone(),
-        peers,
+        peers: Mutex::new(peers),
         peer_idx: AtomicUsize::new(0),
         relay: relay_s,
         device: device_s,
@@ -1468,6 +1503,64 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativePeerId(
     match env.new_string(id) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `Native.selectPeer(id)`：把连接目标钉死在这一台（用户手点的）。
+/// 返回 true 表示目标已切换，supervise 会在下一次循环里改拨这台。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSelectPeer(
+    mut env: JNIEnv,
+    _class: JObject,
+    id: JString,
+) -> jboolean {
+    let id = jstring_to_string(&mut env, &id);
+    let Some(sess) = slot().lock().unwrap().clone() else {
+        return JNI_FALSE;
+    };
+    if sess.select_peer(&id) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// `Native.peerOnline(id)`：这台电脑现在是否可达（relay/发现里有没有它的地址）。
+/// 纯展示用，3 秒拿不到就当离线，别让列表卡住。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativePeerOnline(
+    mut env: JNIEnv,
+    _class: JObject,
+    id: JString,
+) -> jboolean {
+    let id_s = jstring_to_string(&mut env, &id);
+    let Ok(peer_id) = id_s.trim().parse::<iroh::EndpointId>() else {
+        return JNI_FALSE;
+    };
+    let ep = match slot().lock().unwrap().as_ref() {
+        Some(s) => s.ep.clone(),
+        None => return JNI_FALSE,
+    };
+    // 已经连上的那台直接算在线，省一次探测
+    if let Some(s) = slot().lock().unwrap().as_ref() {
+        if s.peer_now() == id_s.trim() {
+            if let Some(c) = s.conn.lock().unwrap().as_ref() {
+                if c.close_reason().is_none() {
+                    return JNI_TRUE;
+                }
+            }
+        }
+    }
+    let found = rt().block_on(async move {
+        match tokio::time::timeout(Duration::from_secs(3), ep.remote_info(peer_id)).await {
+            Ok(Some(info)) => info.addrs().next().is_some(),
+            _ => false,
+        }
+    });
+    if found {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 

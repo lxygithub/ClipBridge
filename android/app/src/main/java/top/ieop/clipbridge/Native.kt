@@ -52,6 +52,15 @@ object Native {
 
     /** 当前目标电脑的 EndpointId（多台电脑时给历史打命名空间，避免两台的 seq 撞在一起） */
     external fun nativePeerId(): String
+
+    /**
+     * 把连接目标钉死在这一台（用户在电脑列表里手点的）。
+     * 会话在跑的时候会立刻掐掉旧连接、改用这一台重连；返回 false = id 不是合法的 EndpointId。
+     */
+    external fun nativeSelectPeer(id: String): Boolean
+
+    /** 这台电脑现在是否可达。会阻塞（最多 3 秒），只在 Dispatchers.IO 里调。 */
+    external fun nativePeerOnline(id: String): Boolean
 }
 
 /** Rust 侧通过 JNI 回调这些方法，方法名与签名必须保持一致。 */

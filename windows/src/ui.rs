@@ -229,6 +229,10 @@ pub struct App {
     zone_hover: AtomicIsize,
     /// 底部浮动提示，1.2 秒后清掉
     hint: Mutex<Option<String>>,
+    /// 本机 EndpointId：窗口里能看、能一键复制，手机端配对要用它
+    self_id: Mutex<String>,
+    /// 鼠标是否停在那枚「本机 ID」胶囊上
+    id_hover: AtomicIsize,
 }
 
 /// 交给网络线程的一份待发内容：文本走 store 排队，图片直接带着 PNG 字节走。
@@ -276,7 +280,18 @@ impl App {
             hover: AtomicIsize::new(-1),
             zone_hover: AtomicIsize::new(0),
             hint: Mutex::new(None),
+            self_id: Mutex::new(String::new()),
+            id_hover: AtomicIsize::new(0),
         }
+    }
+
+    /// 网络线程建好端点后把本机 ID 交进来（标题行那枚胶囊是唯一的展示入口）。
+    pub fn set_self_id(&self, id: String) {
+        *self.self_id.lock().unwrap() = id;
+    }
+
+    pub fn self_id(&self) -> String {
+        self.self_id.lock().unwrap().clone()
     }
 
     /// 网络线程把"发一段文本"的通道交进来（手动粘贴走这里）。
@@ -981,9 +996,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 GetClientRect(hwnd, &mut rc);
                 let idx = row_at(&*app, rc.right, pt);
                 let zone = if hit(&zone_rects(rc.right), pt) { 1 } else { 0 };
+                let idhot = if hit(&id_chip_rect(rc.right), pt) { 1 } else { 0 };
                 let prev = (*app).hover.swap(idx, Ordering::Relaxed);
                 let pz = (*app).zone_hover.swap(zone, Ordering::Relaxed);
-                if prev != idx || pz != zone {
+                let pi = (*app).id_hover.swap(idhot, Ordering::Relaxed);
+                if prev != idx || pz != zone || pi != idhot {
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
             }
@@ -1038,7 +1055,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         return 0;
                     }
                 }
-                if hit(&card, pt) {
+                if hit(&id_chip_rect(rc.right), pt) {
+                    let id = (*app).self_id();
+                    if id.is_empty() {
+                        (*app).set_hint("端点还没起来，稍等再点");
+                    } else if write_clipboard(&id) {
+                        (*app)
+                            .set_hint(&format!("已复制本机 ID · {}", &id[..8.min(id.len())]));
+                    } else {
+                        (*app).set_hint("复制失败，剪贴板被别的程序占用");
+                    }
+                } else if hit(&card, pt) {
                     pick_file(&*app);
                 } else if let Some(sel) = peer_chip_at(&*app, rc.right, pt) {
                     (*app).set_target(sel);
@@ -1269,6 +1296,16 @@ fn badge_rect(width: i32) -> RECT {
     }
 }
 
+/// 标题行最左边那枚「本机 ID」：显示短 id，点击复制完整 64 位。
+fn id_chip_rect(width: i32) -> RECT {
+    RECT {
+        left: width - 16 - 132 - 10 - 62 - 10 - 96,
+        top: 18,
+        right: width - 16 - 132 - 10 - 62 - 10,
+        bottom: 46,
+    }
+}
+
 fn log_chip_rect(width: i32) -> RECT {
     RECT {
         left: width - 16 - 132 - 10 - 62,
@@ -1393,7 +1430,7 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         RECT {
             left: 16,
             top: 8,
-            right: w - 260,
+            right: w - 320,
             bottom: 44,
         },
         title_font(),
@@ -1424,13 +1461,35 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         RECT {
             left: 18,
             top: 44,
-            right: w - 260,
+            right: w - 320,
             bottom: 72,
         },
         small_font(),
         sub_color,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
+
+    // 本机 ID：手机端配对要粘这一串，所以给个能看能复制的入口（点一下整串进剪贴板）
+    let id_rc = id_chip_rect(w);
+    let id = app.self_id();
+    if !id.is_empty() {
+        let hot = app.id_hover.load(Ordering::Relaxed) != 0;
+        fill_round(
+            hdc,
+            id_rc,
+            if hot { 0x0018_2A38 } else { C_PANEL },
+            if hot { C_TEAL } else { C_BORDER },
+            14,
+        );
+        text_in(
+            hdc,
+            &format!("ID {}", &id[..8.min(id.len())]),
+            id_rc,
+            small_font(),
+            if hot { C_TEAL } else { C_DIM },
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+    }
 
     // 页面切换：条目页 ↔ 日志页，同一个窗口里翻
     let on_log = app.page() == 1;

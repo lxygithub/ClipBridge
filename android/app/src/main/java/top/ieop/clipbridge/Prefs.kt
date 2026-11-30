@@ -13,9 +13,17 @@ data class KnownPeer(val id: String, val name: String) {
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("clipbridge", Context.MODE_PRIVATE)
 
-    var peerId: String
-        get() = sp.getString(KEY_PEER, "").orEmpty().ifBlank { defaultPeers().firstOrNull().orEmpty() }
+    /**
+     * 用户手动钉住的那台电脑；空串 = 自动（哪台在线连哪台）。
+     * 这是「默认连接哪台」的唯一开关：钉住之后 Rust 侧就只连这一台，不会偷偷换。
+     */
+    var pinnedPeer: String
+        get() = sp.getString(KEY_PEER, "").orEmpty().trim()
         set(v) = sp.edit().putString(KEY_PEER, v.trim()).apply()
+
+    var peerId: String
+        get() = pinnedPeer.ifBlank { defaultPeers().firstOrNull().orEmpty() }
+        set(v) = pinnedPeer = v
 
     /** 出厂预置的一批电脑（BuildConfig，逗号分隔）。 */
     fun defaultPeers(): List<String> = BuildConfig.DEFAULT_PEERS
@@ -28,11 +36,28 @@ class Prefs(context: Context) {
      * Rust 侧按顺序试，一台连不上就换下一台——换电脑用不必手动改配对。
      */
     fun connectionPeers(): List<String> {
+        // 手动选了某台就只连它：用户在列表里点的是「连这台」，再自动换成别的会很困惑
+        val pinned = pinnedPeer
+        if (pinned.isNotEmpty()) return listOf(pinned)
         val out = LinkedHashSet<String>()
-        sp.getString(KEY_PEER, "").orEmpty().trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
         defaultPeers().forEach { out.add(it) }
         knownPeers().forEach { out.add(it.id) }
         return out.toList()
+    }
+
+    /**
+     * 电脑列表（名字 + id）：钉住的那台排最前，然后是配对过的，最后补上出厂预置。
+     * 改名只影响显示，不动连接目标。
+     */
+    fun peerList(): List<KnownPeer> {
+        val named = knownPeers().associateBy { it.id }
+        val pinned = pinnedPeer
+        val out = LinkedHashMap<String, KnownPeer>()
+        if (pinned.isNotEmpty()) out[pinned] = named[pinned] ?: KnownPeer(pinned, "")
+        knownPeers().forEach { out[it.id] = it }
+        defaultPeers().forEach { if (!out.containsKey(it)) out[it] = KnownPeer(it, "") }
+        // 钉住的那台提最前；sortedBy 是稳定排序，其余保持原顺序
+        return out.values.sortedBy { if (pinned.isNotEmpty() && it.id == pinned) 0 else 1 }
     }
 
     /**
@@ -95,6 +120,7 @@ class Prefs(context: Context) {
     }
 
     fun forgetPeer(id: String) {
+        if (pinnedPeer == id.trim()) pinnedPeer = ""
         val arr = JSONArray()
         knownPeers().filterNot { it.id == id.trim() }.take(10).forEach { p ->
             arr.put(JSONObject().apply {

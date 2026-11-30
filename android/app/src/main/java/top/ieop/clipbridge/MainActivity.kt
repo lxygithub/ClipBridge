@@ -66,11 +66,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import java.io.ByteArrayOutputStream
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -129,13 +134,28 @@ class MainActivity : ComponentActivity() {
         if (prefs.isConfigured) SyncService.start(this)
 
         setContent {
+            // 手动钉住的目标是 UI 状态：在电脑列表里一点就要立刻生效（节点卡、历史命名空间都跟着变）
+            var pinned by remember { mutableStateOf(prefs.pinnedPeer) }
             ChannelScreen(
-                peerId = prefs.peerId,
-                onSave = { peer, relay ->
-                    val changed = peer.trim() != prefs.peerId
-                    prefs.peerId = peer
+                peerId = pinned.ifBlank { prefs.peerId },
+                onPickPeer = { id ->
+                    val next = id.trim()
+                    if (next != prefs.pinnedPeer) {
+                        prefs.pinnedPeer = next
+                        prefs.rememberPeer(next, "")
+                        pinned = prefs.pinnedPeer
+                        // 会话还活着就只改目标（毫秒级）；自动模式或会话没起来才重建端点
+                        Thread {
+                            val switched = next.isNotBlank() &&
+                                runCatching { Native.nativeSelectPeer(next) }.getOrDefault(false)
+                            if (!switched) SyncService.restart(this@MainActivity)
+                        }.start()
+                    }
+                },
+                onSaveRelay = { relay ->
+                    val changed = relay.trim() != prefs.relay
                     prefs.relay = relay
-                    prefs.rememberPeer(peer, "")
+                    // relay 只在建端点时读一次，改了就得重建会话；没改就别白掐一次连接
                     if (changed) SyncService.restart(this) else SyncService.start(this)
                 }
             )
@@ -188,7 +208,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ChannelScreen(
     peerId: String,
-    onSave: (String, String) -> Unit
+    onPickPeer: (String) -> Unit,
+    onSaveRelay: (String) -> Unit
 ) {
     val ctx = LocalContext.current
     val state by BridgeState.state.collectAsState()
@@ -218,6 +239,8 @@ private fun ChannelScreen(
     }
 
     var settingsOpen by remember { mutableStateOf(false) }
+    // 电脑列表（名字 + 在线状态 + 切换）的开关
+    var peersOpen by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<ClipItem?>(null) }
 
     val connected = state == "connected"
@@ -284,7 +307,8 @@ private fun ChannelScreen(
             title = pcName,
             state = state,
             accent = accent,
-            link = link
+            link = link,
+            onClick = { peersOpen = true }
         )
 
         Spacer(Modifier.height(14.dp))
@@ -494,11 +518,34 @@ private fun ChannelScreen(
         )
     }
 
+    // 点节点卡 = 打开电脑列表（名字 + 在线状态 + 点一台就切过去）
+    if (peersOpen) {
+        PeerPickerDialog(
+            prefs = prefs,
+            connected = connected,
+            connectedId = runCatching { Native.nativePeerId() }.getOrDefault(""),
+            onPick = { id ->
+                onPickPeer(id)
+                peersOpen = false
+            },
+            onClose = { peersOpen = false }
+        )
+    }
+
     if (settingsOpen) {
-        SettingsDialog(peerId, prefs.knownPeers(), onClose = { settingsOpen = false }) { peer, relay ->
-            onSave(peer, relay)
-            settingsOpen = false
-        }
+        SettingsDialog(
+            relay0 = prefs.relay,
+            peerCount = prefs.peerList().size,
+            onManage = {
+                settingsOpen = false
+                peersOpen = true
+            },
+            onClose = { settingsOpen = false },
+            onSaveRelay = { relay ->
+                onSaveRelay(relay)
+                settingsOpen = false
+            }
+        )
     }
 }
 
@@ -508,12 +555,14 @@ private fun NodeCard(
     title: String,
     state: String,
     accent: Color,
-    link: String
+    link: String,
+    onClick: () -> Unit = {}
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 10.dp)
+            .clickable(onClick = onClick)
             .background(Palette.panel, RoundedCornerShape(6.dp))
             .border(1.dp, Palette.border, RoundedCornerShape(6.dp))
             .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -532,7 +581,8 @@ private fun NodeCard(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                if (connected) "已连接 · ${Notifier.stateText(state)}" else Notifier.stateText(state),
+                (if (connected) "已连接 · ${Notifier.stateText(state)}" else Notifier.stateText(state)) +
+                    " · 点这里换电脑",
                 color = Palette.dim,
                 fontSize = 10.sp,
                 modifier = Modifier.padding(top = 2.dp)
@@ -700,65 +750,240 @@ private fun OutlineAction(
     }
 }
 
+/** 一台电脑在列表里的状态：先探测中，之后是已连接 / 在线 / 离线。 */
+private enum class PeerState { Probing, Connected, Online, Offline }
+
+private fun peerStateColor(st: PeerState): Color = when (st) {
+    PeerState.Connected -> Palette.teal
+    PeerState.Online -> Palette.teal.copy(alpha = 0.45f)
+    PeerState.Probing -> Palette.amber.copy(alpha = 0.7f)
+    PeerState.Offline -> Palette.border
+}
+
+private fun peerStateText(st: PeerState): String = when (st) {
+    PeerState.Connected -> "已连接"
+    PeerState.Online -> "在线"
+    PeerState.Probing -> "检测中"
+    PeerState.Offline -> "离线"
+}
+
+/**
+ * 电脑列表：本地维护的 EndpointId 清单，显示名字 + 在线状态，点一台就切过去。
+ * 第一行是「自动」——哪台在线连哪台，适合不确定今天开哪台的时候。
+ */
+@Composable
+private fun PeerPickerDialog(
+    prefs: Prefs,
+    connected: Boolean,
+    connectedId: String,
+    onPick: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    var list by remember { mutableStateOf(prefs.peerList()) }
+    var pinned by remember { mutableStateOf(prefs.pinnedPeer) }
+    var status by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var probing by remember { mutableStateOf(true) }
+    var newId by remember { mutableStateOf("") }
+    var newName by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    val ids = list.map { it.id }
+
+    // 在线状态只能在 IO 线程问（JNI 会阻塞到 3s），几台一起并行探，别串着等
+    LaunchedEffect(ids) {
+        while (true) {
+            probing = true
+            val got = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    ids.map { id ->
+                        async { id to runCatching { Native.nativePeerOnline(id) }.getOrDefault(false) }
+                    }.awaitAll().toMap()
+                }
+            }
+            status = got
+            probing = false
+            delay(5000)
+        }
+    }
+
+    fun stateOf(id: String): PeerState = when {
+        connected && connectedId == id -> PeerState.Connected
+        probing && !status.containsKey(id) -> PeerState.Probing
+        status[id] == true -> PeerState.Online
+        else -> PeerState.Offline
+    }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        containerColor = Palette.panel,
+        title = { Text("电脑 · ${list.size} 台", color = Palette.ink, fontSize = 14.sp) },
+        text = {
+            Column(
+                Modifier
+                    .heightIn(max = 380.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // 自动：多台电脑轮流试，哪台在线连哪台
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .background(Palette.void, RoundedCornerShape(4.dp))
+                        .border(
+                            1.dp,
+                            if (pinned.isEmpty()) Palette.teal else Palette.border,
+                            RoundedCornerShape(4.dp)
+                        )
+                        .clickable { onPick("") }
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.size(7.dp).background(if (pinned.isEmpty()) Palette.teal else Palette.border, CircleShape))
+                    Spacer(Modifier.width(9.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("自动选择", color = if (pinned.isEmpty()) Palette.teal else Palette.ink, fontSize = 13.sp)
+                        Text("哪台在线连哪台", color = Palette.faint, fontSize = 9.sp)
+                    }
+                    if (pinned.isEmpty()) Text("默认", color = Palette.teal, fontSize = 9.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+
+                list.forEach { p ->
+                    val st = stateOf(p.id)
+                    val isPinned = p.id == pinned
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp)
+                            .background(Palette.void, RoundedCornerShape(4.dp))
+                            .border(
+                                1.dp,
+                                if (isPinned) Palette.teal else Palette.border,
+                                RoundedCornerShape(4.dp)
+                            )
+                            .clickable { onPick(p.id) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(7.dp).background(peerStateColor(st), CircleShape))
+                        Spacer(Modifier.width(9.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                p.label,
+                                color = if (isPinned) Palette.teal else Palette.ink,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                p.id.take(8) + "…",
+                                color = Palette.faint,
+                                fontSize = 8.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Text(
+                            peerStateText(st),
+                            color = if (st == PeerState.Probing) Palette.amber else Palette.dim,
+                            fontSize = 9.sp
+                        )
+                        if (isPinned) {
+                            Spacer(Modifier.width(8.dp))
+                            Text("默认", color = Palette.teal, fontSize = 9.sp)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        // 从本地列表里彻底删掉（不影响电脑那边）
+                        Text(
+                            "移除",
+                            color = Palette.faint,
+                            fontSize = 9.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    prefs.forgetPeer(p.id)
+                                    list = prefs.peerList()
+                                    pinned = prefs.pinnedPeer
+                                }
+                                .padding(4.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Text("添加电脑", color = Palette.faint, fontSize = 9.sp, letterSpacing = 1.2.sp)
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = newId,
+                    onValueChange = { newId = it },
+                    label = { Text("电脑上的 EndpointId（窗口左上角 ID 点一下复制）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        color = Palette.ink,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("名字（可留空，连上后自动填）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = androidx.compose.ui.text.TextStyle(color = Palette.ink, fontSize = 12.sp)
+                )
+                Spacer(Modifier.height(6.dp))
+                TextButton(
+                    onClick = {
+                        val id = newId.trim()
+                        if (id.length != 64) {
+                            toast(ctx, "EndpointId 应该是 64 位十六进制")
+                            return@TextButton
+                        }
+                        prefs.rememberPeer(id, newName.trim())
+                        list = prefs.peerList()
+                        newId = ""
+                        newName = ""
+                    }
+                ) { Text("加入列表", color = Palette.teal, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onClose) { Text("关闭", color = Palette.dim) }
+        }
+    )
+}
+
 @Composable
 private fun SettingsDialog(
-    defaultPeer: String,
-    peers: List<KnownPeer>,
+    relay0: String,
+    peerCount: Int,
+    onManage: () -> Unit,
     onClose: () -> Unit,
-    onSave: (String, String) -> Unit
+    onSaveRelay: (String) -> Unit
 ) {
-    var peer by remember { mutableStateOf(defaultPeer) }
-    var relay by remember { mutableStateOf("") }
+    var relay by remember { mutableStateOf(relay0) }
     AlertDialog(
         onDismissRequest = onClose,
         containerColor = Palette.panel,
         title = { Text("连接设置", color = Palette.ink, fontSize = 14.sp) },
         text = {
             Column {
-                // M4 多机配对：配对过的电脑一键切，不必每次重新粘 64 位 id
-                if (peers.isNotEmpty()) {
-                    Text("已配对 · ${peers.size} 台（连不上的自动跳过）", color = Palette.faint, fontSize = 9.sp, letterSpacing = 1.2.sp)
-                    Spacer(Modifier.height(6.dp))
-                    peers.forEach { p ->
-                        val current = p.id == defaultPeer
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 3.dp)
-                                .background(Palette.void, RoundedCornerShape(3.dp))
-                                .border(
-                                    1.dp,
-                                    if (current) Palette.teal else Palette.border,
-                                    RoundedCornerShape(3.dp)
-                                )
-                                .clickable { peer = p.id }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(p.label, color = if (current) Palette.teal else Palette.ink, fontSize = 12.sp)
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                if (current) "当前" else p.id.take(8),
-                                color = Palette.faint,
-                                fontSize = 8.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
+                // 电脑都挪进独立列表了：这儿只留一个入口，免得两处都能加机器
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Palette.void, RoundedCornerShape(4.dp))
+                        .border(1.dp, Palette.border, RoundedCornerShape(4.dp))
+                        .clickable(onClick = onManage)
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("电脑 · $peerCount 台", color = Palette.ink, fontSize = 13.sp)
+                        Text("名字、在线状态、切换连接", color = Palette.faint, fontSize = 9.sp)
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Text("管理 ›", color = Palette.teal, fontSize = 11.sp)
                 }
-                OutlinedTextField(
-                    value = peer,
-                    onValueChange = { peer = it },
-                    label = { Text("电脑端 EndpointId") },
-                    modifier = Modifier.fillMaxWidth(),
-                    textStyle = androidx.compose.ui.text.TextStyle(
-                        color = Palette.ink,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = relay,
                     onValueChange = { relay = it },
@@ -793,9 +1018,7 @@ private fun SettingsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                if (peer.isNotBlank()) onSave(peer, relay)
-            }) { Text("保存并连接", color = Palette.teal) }
+            TextButton(onClick = { onSaveRelay(relay) }) { Text("保存", color = Palette.teal) }
         },
         dismissButton = {
             TextButton(onClick = onClose) { Text("取消", color = Palette.dim) }

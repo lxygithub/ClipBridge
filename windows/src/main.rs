@@ -528,6 +528,8 @@ async fn serve_net(
 
     println!("=== clipbridge serve ===");
     net::print_endpoint_info(&ep);
+    // 窗口标题行那枚「ID xxxxxxxx」用它：点一下复制整串，手机端配对直接粘
+    app.set_self_id(ep.id().to_string());
     println!(
         "QUEUE: {} (last seq {})",
         dir.join("store").display(),

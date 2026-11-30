@@ -146,6 +146,14 @@ class SyncService : Service(), BridgeListener {
     override fun onState(state: String) {
         BridgeState.set(state)
         Notifier.updateService(this, state)
+        // 连上的那一刻顺手把「这台电脑叫什么」记进配对表，电脑列表里才不是一串 hex
+        if (state == "connected") {
+            runCatching {
+                val id = Native.nativePeerId()
+                val name = Native.nativePeerName()
+                if (id.isNotBlank() && name.isNotBlank()) Prefs(this).rememberPeer(id, name)
+            }
+        }
     }
 
     override fun onFile(name: String, path: String, size: Long) {
