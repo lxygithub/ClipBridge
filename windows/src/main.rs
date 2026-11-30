@@ -244,7 +244,13 @@ async fn info(secret: iroh::SecretKey, opts: &net::NetOptions, diag: bool) -> Re
 }
 
 /// 已连接设备表。断开后由连接关闭事件清理。
-type Peers = Arc<AsyncMutex<HashMap<EndpointId, Connection>>>;
+/// 一台手机 → 当前那条连接，外加它的 `stable_id`。
+///
+/// 只按 EndpointId 存 Connection 会有个坑：手机重连时新连接先登记、旧连接后才发现断掉，
+/// 旧连接收尾时一句 `remove(&id)` 会把**新**连接的条目一起删掉——PC 上就变成「这台手机没了」，
+/// 但它的数据还在正常接收（handle_conn 还在跑）。带上 stable_id 才能只删自己那一条。
+type PeerEntry = (usize, Connection);
+type Peers = Arc<AsyncMutex<HashMap<EndpointId, PeerEntry>>>;
 
 /// 已报价、等待数据面流的文件。
 struct Pending {
@@ -556,7 +562,7 @@ async fn serve_net(
                 let mut direct_n = 0usize;
                 let mut rtt_max = 0u64;
                 let mut slots = Vec::new();
-                for (id, conn) in map.iter() {
+                for (id, (_, conn)) in map.iter() {
                     if conn.close_reason().is_some() {
                         continue;
                     }
@@ -662,8 +668,15 @@ async fn serve_net(
             let Ok(accepting) = incoming.accept() else { return };
             let Ok(conn) = accepting.await else { return };
             let id = conn.remote_id();
-            println!("[conn] accepted {} ({id})", id.fmt_short());
-            peers.lock().await.insert(id, conn.clone());
+            let sid = conn.stable_id();
+            println!("[conn] accepted {} ({id}) sid={sid}", id.fmt_short());
+            // 同一台手机重复连：以新连接为准，旧的直接关掉（否则两条连接抢着收发，状态会抖）
+            if let Some((old_sid, old)) = peers.lock().await.insert(id, (sid, conn.clone())) {
+                if old_sid != sid {
+                    println!("[conn] supersede {} sid={old_sid} → {sid}", id.fmt_short());
+                    old.close(0u32.into(), b"superseded");
+                }
+            }
 
             // 反向自我介绍：手机端的节点卡要显示电脑名，不然只能看到一串 id。
             // 走一条独立 bi 流，和 HELLO/补发逻辑互不干扰。
@@ -742,13 +755,22 @@ async fn serve_net(
             {
                 eprintln!("[conn] {err:#}");
             }
-            peers.lock().await.remove(&id);
+            // 只摘掉自己那一条：这台手机可能已经用新连接重新登记了
+            let left = {
+                let mut map = peers.lock().await;
+                let mine = map.get(&id).map(|(s, _)| *s) == Some(sid);
+                if mine {
+                    map.remove(&id);
+                }
+                map.len()
+            };
             // 断链要说清是谁断的、为什么断：手机侧 hb 判死会带 "link dead"，
             // 本地主动收尾是 "done"，没 reason 说明是对端进程直接消失。
             println!(
-                "[conn] closed {} reason={:?}",
+                "[conn] closed {} sid={sid} reason={:?} (still {} peer online)",
                 id.fmt_short(),
-                tail.close_reason()
+                tail.close_reason(),
+                left
             );
         });
     }
@@ -991,7 +1013,7 @@ async fn target_conns(peers: &Peers, app: &std::sync::Arc<ui::App>) -> Vec<Conne
             None => true,
             Some(t) => &id.to_string() == t,
         })
-        .map(|(_, conn)| conn.clone())
+        .map(|(_, (_, conn))| conn.clone())
         .collect()
 }
 
