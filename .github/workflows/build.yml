@@ -13,8 +13,22 @@ permissions:
   contents: write
 
 jobs:
+  # 一次构建只取一个时间戳：exe 和 apk 的文件名必须对得上，否则不知道该装哪个
+  stamp:
+    name: build stamp
+    runs-on: ubuntu-latest
+    outputs:
+      ts: ${{ steps.s.outputs.ts }}
+      sha7: ${{ steps.s.outputs.sha7 }}
+    steps:
+      - id: s
+        run: |
+          echo "ts=$(TZ='Asia/Shanghai' date +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          echo "sha7=$(git rev-parse --short=7 HEAD 2>/dev/null || echo ${GITHUB_SHA::7})" >> "$GITHUB_OUTPUT"
+
   windows:
     name: windows exe
+    needs: [stamp]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,11 +41,8 @@ jobs:
       - name: collect
         shell: pwsh
         run: |
-          # 文件名带构建时间（北京时间）+ 短 sha，和 APK 同一套规则
-          $ts = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
-            [DateTime]::UtcNow, "China Standard Time").ToString("yyyyMMdd-HHmm")
-          $sha = (git rev-parse --short HEAD).Trim()
-          $name = "clipbridge-$ts-$sha.exe"
+          # 文件名带构建时间（北京时间）+ 短 sha，和 APK 同一套规则、同一个时间戳
+          $name = "clipbridge-${{ needs.stamp.outputs.ts }}-${{ needs.stamp.outputs.sha7 }}.exe"
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item target\release\clipbridge.exe "out\$name"
           "EXE_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -44,6 +55,7 @@ jobs:
 
   android:
     name: android apk
+    needs: [stamp]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,10 +88,7 @@ jobs:
           ./gradlew assembleDebug --no-daemon --console=plain
       - name: collect
         run: |
-          # 文件名带构建时间（北京时间）+ 短 sha：同时装两个版本时一眼看出哪个新
-          TS=$(TZ='Asia/Shanghai' date +%Y%m%d-%H%M)
-          SHA=$(git rev-parse --short HEAD)
-          NAME="clipbridge-$TS-$SHA.apk"
+          NAME="clipbridge-${{ needs.stamp.outputs.ts }}-${{ needs.stamp.outputs.sha7 }}.apk"
           mkdir -p out
           cp android/app/build/outputs/apk/debug/app-debug.apk "out/$NAME"
           echo "APK_NAME=$NAME" >> $GITHUB_ENV
@@ -92,7 +101,7 @@ jobs:
 
   release:
     name: publish latest
-    needs: [windows, android]
+    needs: [stamp, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
