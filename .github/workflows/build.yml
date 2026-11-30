@@ -27,13 +27,19 @@ jobs:
       - name: collect
         shell: pwsh
         run: |
+          # 文件名带构建时间（北京时间）+ 短 sha，和 APK 同一套规则
+          $ts = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+            [DateTime]::UtcNow, "China Standard Time").ToString("yyyyMMdd-HHmm")
+          $sha = (git rev-parse --short HEAD).Trim()
+          $name = "clipbridge-$ts-$sha.exe"
           New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item target\release\clipbridge.exe out\clipbridge.exe
-          (Get-Item out\clipbridge.exe).Length
+          Copy-Item target\release\clipbridge.exe "out\$name"
+          "EXE_NAME=$name" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem out | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: clipbridge-windows-x64
-          path: out/clipbridge.exe
+          path: out/*.exe
           if-no-files-found: error
 
   android:
@@ -95,24 +101,25 @@ jobs:
       - name: gather
         run: |
           mkdir -p out
-          cp artifacts/clipbridge-windows-x64/clipbridge.exe out/clipbridge.exe
-          # 带时间戳的那份是给人下载看的；再留一份固定名 clipbridge.apk，老链接/收藏不失效
+          # 带时间戳的那份是给人下载看的；再各留一份固定名，老链接/收藏不失效
+          EXE=$(ls artifacts/clipbridge-windows-x64/*.exe | head -1)
           APK=$(ls artifacts/clipbridge-android-apk/*.apk | head -1)
-          cp "$APK" out/
-          cp "$APK" out/clipbridge.apk
+          cp "$EXE" out/ && cp "$EXE" out/clipbridge.exe
+          cp "$APK" out/ && cp "$APK" out/clipbridge.apk
           echo "APK_NAME=$(basename "$APK")" >> $GITHUB_ENV
+          echo "EXE_NAME=$(basename "$EXE")" >> $GITHUB_ENV
           ls -l out
-      - name: prune old timestamped apks
+      - name: prune old timestamped builds
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # latest release 是滚动覆盖的：不清掉旧的带时间戳包，每构建一次就永久多堆 24MB。
+          # latest release 是滚动覆盖的：不清掉旧的带时间戳产物，每构建一次就永久多堆 40MB。
           # 直接用 REST API（release job 没有 checkout，gh 认不出仓库，会静默失败）
           curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/latest" \
-            | jq -r '.assets[]? | select(.name | test("^clipbridge-[0-9]{8}-[0-9]{4}-[0-9a-f]{7}\\.apk$")) | "\(.id) \(.name)"' \
+            | jq -r '.assets[]? | select(.name | test("^clipbridge-[0-9]{8}-[0-9]{4}-[0-9a-f]{7}\\.(apk|exe)$")) | "\(.id) \(.name)"' \
             | while read -r id name; do
-                [ "$name" = "$APK_NAME" ] && continue
+                if [ "$name" = "$APK_NAME" ] || [ "$name" = "$EXE_NAME" ]; then continue; fi
                 echo "delete $name"
                 curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id"
@@ -121,9 +128,10 @@ jobs:
         with:
           tag_name: latest
           name: latest build
-          body: "自动构建：${{ github.sha }}\n安装包：${{ env.APK_NAME }}"
+          body: "自动构建：${{ github.sha }}\n安装包：${{ env.APK_NAME }}\n客户端：${{ env.EXE_NAME }}"
           files: |
             out/clipbridge.exe
             out/clipbridge.apk
             out/clipbridge-*.apk
+            out/clipbridge-*.exe
           make_latest: true
