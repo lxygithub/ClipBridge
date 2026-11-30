@@ -23,7 +23,9 @@ class Prefs(context: Context) {
 
     var peerId: String
         get() = pinnedPeer.ifBlank { defaultPeers().firstOrNull().orEmpty() }
-        set(v) = pinnedPeer = v
+        set(v) {
+            pinnedPeer = v
+        }
 
     /** 出厂预置的一批电脑（BuildConfig，逗号分隔）。 */
     fun defaultPeers(): List<String> = BuildConfig.DEFAULT_PEERS
