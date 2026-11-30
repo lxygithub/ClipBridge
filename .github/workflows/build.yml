@@ -70,12 +70,18 @@ jobs:
           ./gradlew assembleDebug --no-daemon --console=plain
       - name: collect
         run: |
-          mkdir -p out && cp android/app/build/outputs/apk/debug/app-debug.apk out/clipbridge.apk
+          # 文件名带构建时间（北京时间）+ 短 sha：同时装两个版本时一眼看出哪个新
+          TS=$(TZ='Asia/Shanghai' date +%Y%m%d-%H%M)
+          SHA=$(git rev-parse --short HEAD)
+          NAME="clipbridge-$TS-$SHA.apk"
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk "out/$NAME"
+          echo "APK_NAME=$NAME" >> $GITHUB_ENV
           ls -l out
       - uses: actions/upload-artifact@v4
         with:
           name: clipbridge-android-apk
-          path: out/clipbridge.apk
+          path: out/*.apk
           if-no-files-found: error
 
   release:
@@ -90,14 +96,27 @@ jobs:
         run: |
           mkdir -p out
           cp artifacts/clipbridge-windows-x64/clipbridge.exe out/clipbridge.exe
-          cp artifacts/clipbridge-android-apk/clipbridge.apk out/clipbridge.apk
+          # 带时间戳的那份是给人下载看的；再留一份固定名 clipbridge.apk，老链接/收藏不失效
+          APK=$(ls artifacts/clipbridge-android-apk/*.apk | head -1)
+          cp "$APK" out/
+          cp "$APK" out/clipbridge.apk
+          echo "APK_NAME=$(basename "$APK")" >> $GITHUB_ENV
           ls -l out
+      - name: prune old timestamped apks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # latest release 是滚动覆盖的：不清掉旧的带时间戳包，每构建一次就永久多堆 24MB
+          gh release view latest --json assets -q '.assets[].name' 2>/dev/null \
+            | grep -E '^clipbridge-[0-9]{8}-[0-9]{4}-[0-9a-f]{7}\.apk$' \
+            | while read -r n; do [ "$n" = "$APK_NAME" ] || gh release delete-asset latest "$n" -y > /dev/null; done || true
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: latest build
-          body: "自动构建：${{ github.sha }}"
+          body: "自动构建：${{ github.sha }}\n安装包：${{ env.APK_NAME }}"
           files: |
             out/clipbridge.exe
             out/clipbridge.apk
+            out/clipbridge-*.apk
           make_latest: true
