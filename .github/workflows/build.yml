@@ -106,10 +106,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # latest release 是滚动覆盖的：不清掉旧的带时间戳包，每构建一次就永久多堆 24MB
-          gh release view latest --json assets -q '.assets[].name' 2>/dev/null \
-            | grep -E '^clipbridge-[0-9]{8}-[0-9]{4}-[0-9a-f]{7}\.apk$' \
-            | while read -r n; do [ "$n" = "$APK_NAME" ] || gh release delete-asset latest "$n" -y > /dev/null; done || true
+          # latest release 是滚动覆盖的：不清掉旧的带时间戳包，每构建一次就永久多堆 24MB。
+          # 直接用 REST API（release job 没有 checkout，gh 认不出仓库，会静默失败）
+          curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/latest" \
+            | jq -r '.assets[]? | select(.name | test("^clipbridge-[0-9]{8}-[0-9]{4}-[0-9a-f]{7}\\.apk$")) | "\(.id) \(.name)"' \
+            | while read -r id name; do
+                [ "$name" = "$APK_NAME" ] && continue
+                echo "delete $name"
+                curl -s -o /dev/null -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id"
+              done
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
