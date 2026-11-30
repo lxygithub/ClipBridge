@@ -1,6 +1,12 @@
 package top.ieop.clipbridge
 
 import android.app.AlarmManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -21,11 +27,114 @@ class SyncService : Service(), BridgeListener {
     @Volatile
     private var started = false
 
+    /** 上次确认真活着的时间（onState("connected")）；0 = 这次启动后还没连上过 */
+    @Volatile
+    private var lastConnectedAt = 0L
+
+    /** 这次会话是什么时候拉起来的：还没连上过时，用它算「是不是已经等太久了」 */
+    @Volatile
+    private var startedAt = 0L
+
+    /** 上次自愈的时间，防抖：重建端点要几秒，别来回抖 */
+    @Volatile
+    private var lastHealAt = 0L
+
+    /** startBridge / 自愈 互斥：onStartCommand 和看门狗可能同时动手 */
+    private val startLock = Any()
+
+    @Volatile
+    private var watchdog: Thread? = null
+
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+
     override fun onCreate() {
         super.onCreate()
         Notifier.ensureChannels(this)
         // 服务可能先于 Activity 起来（开机自启），历史也在这里读一次
         BridgeState.attach(this)
+        watchNetwork()
+        watchHealth()
+    }
+
+    /**
+     * 网络变化是「连不上」最常见的触发点：休眠掉网、Wi-Fi 换 4G、飞行模式进出。
+     * 新网一起来给 5 秒自连机会，还连不上就把会话整个重建（endpoint 绑的旧 socket 已经废了）。
+     */
+    private fun watchNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (BridgeState.state.value == "connected") return
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (BridgeState.state.value != "connected") heal("network changed")
+                }, 5000)
+            }
+        }
+        // 只关心「当前默认网络」，别为每个网卡都存一份
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
+            .onSuccess { netCallback = cb }
+        if (netCallback == null) {
+            // 老系统/个别 ROM 上 registerDefaultNetworkCallback 会抛，退回全量回调
+            runCatching { cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb) }
+                .onSuccess { netCallback = cb }
+        }
+    }
+
+    /**
+     * 保活看门狗：MIUI/EMUI 把后台网络掐了之后，iroh 的 endpoint 有时会卡在「拨不通但也不报错」，
+     * 光靠 Rust 里的退避重连永远连不上——表现就是回到前台一直「未连接（自动重试中）」。
+     * 这里按「多久没真连上」判断，超时就 nativeStop + nativeStart 重建会话（和手动杀进程重开等价的快路径）。
+     */
+    private fun watchHealth() {
+        if (watchdog != null) return
+        watchdog = Thread({
+            while (true) {
+                try {
+                    Thread.sleep(10_000)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                if (!started) continue
+                val now = System.currentTimeMillis()
+                val since = if (lastConnectedAt > 0) lastConnectedAt else startedAt
+                val down = BridgeState.state.value != "connected"
+                // 后台放宽阈值：整夜待机 + 断网时不停重建端点只会白耗电
+                val limit = if (appVisible) UNHEALTHY_MS else UNHEALTHY_BG_MS
+                if (down && now - since > limit) heal("stuck ${(now - since) / 1000}s")
+            }
+        }, "bridge-watchdog").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 现在有没有可用的数据网络：没有网络时重建端点纯属白折腾，等 onAvailable 就行。 */
+    private fun hasNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val net = cm.activeNetwork ?: return false
+        val cap = cm.getNetworkCapabilities(net) ?: return false
+        return cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /** 重建会话：先把旧 endpoint 关掉（阻塞，放子线程），再按当前配置重新连。 */
+    private fun heal(reason: String) {
+        if (!hasNetwork()) return
+        val now = System.currentTimeMillis()
+        val gap = if (appVisible) HEAL_GAP_MS else HEAL_GAP_BG_MS
+        if (lastHealAt != 0L && now - lastHealAt < gap) return
+        synchronized(startLock) {
+            if (lastHealAt != 0L && now - lastHealAt < gap) return
+            lastHealAt = now
+            Log.w(TAG, "self-heal: $reason")
+        }
+        // 让 UI 立刻从「自动重试中」翻成「正在连接」，别让人以为卡死了
+        BridgeState.set("connecting")
+        Notifier.updateService(this, "connecting")
+        Thread({
+            runCatching { Native.nativeStop() }
+            val prefs = Prefs(this)
+            if (prefs.isConfigured) startBridge(prefs)
+        }, "bridge-heal").start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -41,8 +150,13 @@ class SyncService : Service(), BridgeListener {
         }
 
         if (intent?.action == ACTION_RESTART) {
-            // 切到另一台电脑：先拆旧连接（nativeStop 会阻塞，放子线程），再按新配置重连
-            started = false
+            // 切到另一台电脑 / 外部要求重建：先拆旧连接（nativeStop 会阻塞，放子线程），再按新配置重连
+            synchronized(startLock) {
+                started = false
+                lastConnectedAt = 0L
+                // 外部显式要求重建时不防抖（用户点了切换就该立刻换）
+                lastHealAt = 0L
+            }
             Thread {
                 Native.nativeStop()
                 val prefs = Prefs(this)
@@ -103,7 +217,12 @@ class SyncService : Service(), BridgeListener {
     }
 
     private fun startBridge(prefs: Prefs) {
-        started = true
+        synchronized(startLock) {
+            started = true
+            startedAt = System.currentTimeMillis()
+            // 新会话的「多久没连上」从这里重新算，别拿上一轮的连接时间去比
+            lastConnectedAt = 0L
+        }
         val dir = filesDir.absolutePath
         // 逗号分隔的多台电脑：Rust 侧按顺序试，一台连不上自动换下一台
         val peer = prefs.connectionPeers().joinToString(",")
@@ -148,6 +267,7 @@ class SyncService : Service(), BridgeListener {
         Notifier.updateService(this, state)
         // 连上的那一刻顺手把「这台电脑叫什么」记进配对表，电脑列表里才不是一串 hex
         if (state == "connected") {
+            lastConnectedAt = System.currentTimeMillis()
             runCatching {
                 val id = Native.nativePeerId()
                 val name = Native.nativePeerName()
@@ -205,6 +325,14 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onDestroy() {
+        netCallback?.let { cb ->
+            runCatching {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            }
+        }
+        netCallback = null
+        watchdog?.interrupt()
+        watchdog = null
         Native.nativeStop()
         started = false
         super.onDestroy()
@@ -221,6 +349,20 @@ class SyncService : Service(), BridgeListener {
 
         /** 兜底唤醒周期：15 分钟是 AlarmManager 能用的最短周期，再短就是白耗电。 */
         private const val WAKE_INTERVAL_MS = 15L * 60L * 1000L
+
+        /** 多久没真连上就重建会话。连接本身有 12s 超时 + 8s 退避，45s 够跑两三轮了。 */
+        private const val UNHEALTHY_MS = 45_000L
+
+        /** 两次自愈之间的最小间隔：重建端点要几秒，太勤反而一直连不上。 */
+        private const val HEAL_GAP_MS = 60_000L
+
+        /** 后台阈值放得更松：待机整夜也不该每分钟重建一次端点 */
+        private const val UNHEALTHY_BG_MS = 5L * 60L * 1000L
+        private const val HEAL_GAP_BG_MS = 10L * 60L * 1000L
+
+        /** App 是否在前台：MainActivity 的 onResume/onPause 维护 */
+        @Volatile
+        var appVisible = false
         private const val WAKE_REQUEST = 1001
 
         /** 换了目标电脑：断开旧连接、按新配置重来。 */

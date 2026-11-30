@@ -183,10 +183,15 @@ class MainActivity : ComponentActivity() {
         // 前台节奏：更勤的探活，并且立刻踢一次（2.5s 探不通就断开重连，不等一分钟）
         runCatching { Native.nativeSetForeground(true) }
         if (!prefs.isConfigured) return
+        // 前后台标记：后台时自愈阈值放得更松，别整夜反复重建端点
+        SyncService.appVisible = true
+        // MIUI/EMUI 常在后台把前台服务一起清掉：回前台先幂等拉一次服务，别等 15 分钟兜底闹钟
+        SyncService.start(this)
         // 只有「很久很久没确认活着」才重建会话：重建要重开 endpoint，比让 supervisor
         // 直接重连慢得多（实测能差十几秒），所以常规快恢复交给上面的探活。
+        // idle < 0 = 这个进程里还没有过活连接（会话刚建/服务刚被拉起来），交给服务自己连。
         val idle = runCatching { Native.nativeIdleMs() }.getOrDefault(-1L)
-        if (idle < RECOVER_IDLE_MS) return
+        if (idle < 0 || idle < RECOVER_IDLE_MS) return
         val now = System.currentTimeMillis()
         if (now - prefs.lastRecover < RECOVER_GAP_MS) return
         prefs.lastRecover = now
@@ -195,6 +200,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        SyncService.appVisible = false
         // 后台把心跳放慢（20s、三次失败才断），省电优先
         runCatching { Native.nativeSetForeground(false) }
     }
