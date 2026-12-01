@@ -279,13 +279,14 @@ class SyncService : Service(), BridgeListener {
     override fun onFile(name: String, path: String, size: Long) {
         // 文件不再是独立列表，直接作为一条普通时间线条目（点开就能看）
         BridgeState.pushFile(name = name, size = size, path = path, outgoing = false)
-        Notifier.showFile(this, name, size)
+        Notifier.showFile(this, name, size, path = path)
     }
 
     override fun onImage(seq: Long, path: String, w: Long, h: Long) {
         BridgeState.lastSeq.value = seq
         BridgeState.pushImage(path, w.toInt(), h.toInt(), outgoing = false, peer = peerKey())
-        Notifier.showText(this, seq, "图片 ${w}×${h} · 已存到手机")
+        // 图片也挂「分享」，通知栏里一步就能甩进微信
+        Notifier.showText(this, seq, "图片 ${w}×${h} · 已存到手机", imagePath = path)
     }
 
     /** 历史快照：只填时间线，不通知（否则一次补 20 条会炸一堆通知）。 */

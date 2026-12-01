@@ -1079,35 +1079,11 @@ private fun humanSize(n: Long): String = when {
     else -> "%.2f GB".format(n / 1024.0 / 1024.0 / 1024.0)
 }
 
-private fun fileMime(file: File): String {
-    val ext = file.extension.lowercase()
-    return when (ext) {
-        "jpg", "jpeg" -> "image/jpeg"
-        "png" -> "image/png"
-        "gif" -> "image/gif"
-        "mp4" -> "video/mp4"
-        "mp3" -> "audio/mpeg"
-        "pdf" -> "application/pdf"
-        "txt", "md", "log" -> "text/plain"
-        "apk" -> "application/vnd.android.package-archive"
-        "zip" -> "application/zip"
-        else -> "application/octet-stream"
-    }
-}
-
 /** 长按分享：把 app 私有目录里的文件通过 FileProvider 授权给别的 app。 */
 private fun shareFile(ctx: Context, file: File) {
-    runCatching {
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = fileMime(file)
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(send, "分享 ${file.name}")
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        ctx.startActivity(chooser)
-    }.onFailure { toast(ctx, "分享失败：${it.message}") }
+    // 和通知栏「分享」按钮走同一套构造，少一处重复
+    runCatching { ctx.startActivity(chooserFor(ctx, file)) }
+        .onFailure { toast(ctx, "分享失败：${it.message}") }
 }
 
 private fun openFile(ctx: Context, file: File) {

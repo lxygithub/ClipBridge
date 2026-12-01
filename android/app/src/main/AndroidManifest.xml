@@ -98,6 +98,15 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- 通知栏「分享」按钮的落点：无界面，拉起系统分享面板就退出 -->
+        <activity
+            android:name=".ShareActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- 通知按钮：直接写剪贴板 -->
         <receiver
             android:name=".CopyReceiver"

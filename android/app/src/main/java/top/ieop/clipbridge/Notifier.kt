@@ -43,8 +43,11 @@ object Notifier {
         )
     }
 
-    /** 文本通知：点正文回 app，点「复制」直接写剪贴板。 */
-    fun showText(ctx: Context, seq: Long, text: String) {
+    /**
+     * 文本通知：点正文回 app，点「复制」直接写剪贴板。
+     * `imagePath` 非空表示这条其实是电脑发来的图片，额外挂一个「分享」（直接进微信等）。
+     */
+    fun showText(ctx: Context, seq: Long, text: String, imagePath: String? = null) {
         val body = text.take(4000)
         val open = PendingIntent.getActivity(
             ctx, 0,
@@ -60,15 +63,20 @@ object Notifier {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val n = Notification.Builder(ctx, CH_TEXT)
+        val b = Notification.Builder(ctx, CH_TEXT)
             .setSmallIcon(R.drawable.ic_shortcut_clip)
-            .setContentTitle("来自电脑的文本")
+            .setContentTitle(if (imagePath != null) "来自电脑的图片" else "来自电脑的文本")
             .setContentText(body.lineSequence().first().take(80))
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "复制", copy).build())
             .setAutoCancel(true)
-            .build()
+        if (imagePath != null) {
+            b.addAction(
+                Notification.Action.Builder(null, "分享", ShareActivity.pending(ctx, imagePath)).build()
+            )
+        }
+        val n = b.build()
 
         ctx.getSystemService(NotificationManager::class.java)
             .notify(10_000 + (seq % 500).toInt(), n)
@@ -99,20 +107,25 @@ object Notifier {
         ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, n)
     }
 
-    fun showFile(ctx: Context, name: String, size: Long) {
+    fun showFile(ctx: Context, name: String, size: Long, path: String? = null) {
         val open = PendingIntent.getActivity(
             ctx, 2,
             Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = Notification.Builder(ctx, CH_FILE)
+        val b = Notification.Builder(ctx, CH_FILE)
             .setSmallIcon(R.drawable.ic_shortcut_file)
             .setContentTitle("文件已保存 · $name")
-            .setContentText(human(size) + " · 在应用内查看路径")
+            .setContentText(human(size) + " · 点开可查看或分享")
             .setContentIntent(open)
             .setAutoCancel(true)
-            .build()
-        ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, n)
+        // 分享按钮：拿到的就是 inbox 里那份真文件，微信/QQ/网盘都能直接吃
+        if (!path.isNullOrBlank()) {
+            b.addAction(
+                Notification.Action.Builder(null, "分享", ShareActivity.pending(ctx, path)).build()
+            )
+        }
+        ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, b.build())
     }
 
     /** 手机发文件的结果。 */
