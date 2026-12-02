@@ -72,7 +72,8 @@ object BridgeState {
                     imagePath = path,
                     imageW = o.optInt("imageW", 0),
                     imageH = o.optInt("imageH", 0),
-                    filePath = fpath?.takeIf { File(it).exists() },
+                    // 收到的文件现在在系统「下载」目录，可能存着 content:// —— 不能只按路径判存在
+                    filePath = fpath?.takeIf { refExists(ctx, it) },
                     fileSize = o.optLong("fileSize", 0),
                     isFile = o.optBoolean("isFile", false),
                     peer = o.optString("peer")

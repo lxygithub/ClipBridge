@@ -115,14 +115,14 @@ object Notifier {
         )
         val b = Notification.Builder(ctx, CH_FILE)
             .setSmallIcon(R.drawable.ic_shortcut_file)
-            .setContentTitle("文件已保存 · $name")
+            .setContentTitle("文件已存到「下载」 · $name")
             .setContentText(human(size) + " · 点开可查看或分享")
             .setContentIntent(open)
             .setAutoCancel(true)
         // 分享按钮：拿到的就是 inbox 里那份真文件，微信/QQ/网盘都能直接吃
         if (!path.isNullOrBlank()) {
             b.addAction(
-                Notification.Action.Builder(null, "分享", ShareActivity.pending(ctx, path)).build()
+                Notification.Action.Builder(null, "分享", ShareActivity.pending(ctx, path, name)).build()
             )
         }
         ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, b.build())

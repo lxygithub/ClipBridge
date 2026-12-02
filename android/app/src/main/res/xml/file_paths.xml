@@ -3,4 +3,6 @@
     <!-- 收到的文件落在 files/inbox/，分享时从这里临时授权给别的 app -->
     <files-path name="files" path="." />
     <cache-path name="cache" path="." />
+    <!-- Android 9 及以下收到的文件直接落在公共「下载」目录，分享时也要能授权出去 -->
+    <external-path name="downloads" path="Download/" />
 </paths>

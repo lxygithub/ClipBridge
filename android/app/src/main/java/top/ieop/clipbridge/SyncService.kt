@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import java.io.File
 
 /**
  * 实时模式常驻服务：持有到 Windows 的 iroh 长连接，收到推送就发通知。
@@ -277,9 +278,25 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onFile(name: String, path: String, size: Long) {
+        // 电脑发来的文件直接进系统「下载」目录：导出成功就只留那一份，私有 inbox 那份删掉；
+        // 导出失败（权限被拒/空间不足）才退回私有路径，至少还能点开看
+        // 大文件别在回调线程里搬：那根线程同时还在推进这条连接（心跳、下一个文件都靠它）
+        if (size <= INLINE_COPY_BYTES) {
+            deliver(name, size, path)
+        } else {
+            Thread { deliver(name, size, path) }.start()
+        }
+    }
+
+    /** 落地 + 进时间线 + 通知。导出到「下载」成功就用那份，失败退回私有路径。 */
+    private fun deliver(name: String, size: Long, path: String) {
+        val exported = Downloads.export(this, File(path))
+        // 落盘时可能因重名被改名，列表和通知都用真实文件名
+        val shown = exported?.name ?: name
+        val ref = exported?.ref ?: path
         // 文件不再是独立列表，直接作为一条普通时间线条目（点开就能看）
-        BridgeState.pushFile(name = name, size = size, path = path, outgoing = false)
-        Notifier.showFile(this, name, size, path = path)
+        BridgeState.pushFile(name = shown, size = size, path = ref, outgoing = false)
+        Notifier.showFile(this, shown, size, path = ref)
     }
 
     override fun onImage(seq: Long, path: String, w: Long, h: Long) {
@@ -343,6 +360,9 @@ class SyncService : Service(), BridgeListener {
 
     companion object {
         private const val TAG = "SyncService"
+
+        /** 这么大的文件直接当场搬；更大的挪到工作线程，别卡住连接回调线程 */
+        private const val INLINE_COPY_BYTES = 8L * 1024 * 1024
 
         const val ACTION_CANCEL_TRANSFER = "top.ieop.clipbridge.CANCEL_TRANSFER"
         const val ACTION_RESTART = "top.ieop.clipbridge.RESTART"

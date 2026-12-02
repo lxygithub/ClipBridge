@@ -76,7 +76,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import java.io.ByteArrayOutputStream
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -134,6 +133,12 @@ class MainActivity : ComponentActivity() {
         // M4：把上次的历史读回时间线（最多 200 条）
         BridgeState.attach(this)
         askNotificationPermission()
+        // Android 9 及以下：收到的文件要写公共「下载」目录，先要到存储权限（10+ 走 MediaStore，不需要）
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 0x51) }
+        }
 
         // 已配对就顺手把常驻服务拉起来；只是建立连接，不会去读剪贴板
         if (prefs.isConfigured) SyncService.start(this)
@@ -388,10 +393,10 @@ private fun ChannelScreen(
                                     // 图片：直接进预览页（可缩放），不再弹详情框
                                     preview = item
                                 } else if (item.isFile) {
-                                    if (fp != null && isImageFile(fp)) {
+                                    if (fp != null && isImageName(item.text)) {
                                         preview = item
                                     } else if (fp != null) {
-                                        openFile(ctx, File(fp))
+                                        openFile(ctx, fp, item.text)
                                     } else {
                                         toast(ctx, "这个文件已经在「$pcName」上")
                                     }
@@ -400,9 +405,9 @@ private fun ChannelScreen(
                                 }
                             },
                             onShare = when {
-                                item.imagePath != null -> ({ shareFile(ctx, File(item.imagePath)) })
+                                item.imagePath != null -> ({ shareFile(ctx, item.imagePath, item.text) })
                                 item.isFile && item.filePath != null ->
-                                    ({ shareFile(ctx, File(item.filePath)) })
+                                    ({ shareFile(ctx, item.filePath, item.text) })
                                 else -> null
                             }
                         )
@@ -530,7 +535,7 @@ private fun ChannelScreen(
                 val img = item.imagePath
                 if (img != null) {
                     TextButton(onClick = {
-                        openFile(ctx, File(img))
+                        openFile(ctx, img, item.text)
                         selected = null
                     }) { Text("用别的应用打开", color = Palette.teal) }
                 } else {
@@ -668,21 +673,21 @@ private fun ImagePreviewPage(
     onRemove: () -> Unit
 ) {
     val ctx = LocalContext.current
-    val path = item.imagePath ?: item.filePath
-    val file = path?.let { File(it) }
-    val name = file?.name ?: item.text.ifBlank { "图片" }
-    var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
-    var failed by remember(path) { mutableStateOf(false) }
-    var scale by remember(path) { mutableStateOf(1f) }
-    var offset by remember(path) { mutableStateOf(Offset.Zero) }
+    // imagePath 一定是私有目录的 PNG；filePath 可能是「下载」目录的路径或 content://
+    val ref = item.imagePath ?: item.filePath
+    val name = item.text.ifBlank { "图片" }
+    var bmp by remember(ref) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(ref) { mutableStateOf(false) }
+    var scale by remember(ref) { mutableStateOf(1f) }
+    var offset by remember(ref) { mutableStateOf(Offset.Zero) }
 
     // 系统返回键回时间线
     BackHandler(onBack = onClose)
 
-    LaunchedEffect(path) {
-        val p = path ?: return@LaunchedEffect
+    LaunchedEffect(ref) {
+        val r = ref ?: return@LaunchedEffect
         // 手机拍的照片动辄 4000px，按长边先降一次采样，别为了看大图把内存打爆
-        val got = withContext(Dispatchers.IO) { decodeScaled(p, 2400) }
+        val got = withContext(Dispatchers.IO) { decodeRefScaled(ctx, r, 2400) }
         bmp = got
         failed = got == null
     }
@@ -741,7 +746,7 @@ private fun ImagePreviewPage(
                             translationX = offset.x
                             translationY = offset.y
                         }
-                        .pointerInput(path) {
+                        .pointerInput(ref) {
                             detectTransformGestures { _, pan, zoom, _ ->
                                 val next = (scale * zoom).coerceIn(1f, 5f)
                                 scale = next
@@ -749,7 +754,7 @@ private fun ImagePreviewPage(
                                 offset = if (next <= 1f) Offset.Zero else offset + pan
                             }
                         }
-                        .pointerInput(path) {
+                        .pointerInput(ref) {
                             detectTapGestures(onDoubleTap = {
                                 if (scale > 1f) {
                                     scale = 1f
@@ -782,24 +787,25 @@ private fun ImagePreviewPage(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             OutlineAction("分享", Palette.teal, Modifier.weight(1f)) {
-                file?.let { shareFile(ctx, it) }
+                ref?.let { shareFile(ctx, it, name) }
             }
             OutlineAction("发回电脑", Palette.amber, Modifier.weight(1f)) {
                 Thread {
+                    val local = ref?.let { materialize(ctx, it, name) }
                     val ok = when {
-                        item.imagePath != null -> runCatching { File(item.imagePath).readBytes() }
-                            .getOrNull()
+                        item.imagePath != null -> readRef(ctx, item.imagePath)
                             ?.let { png -> runCatching { Native.nativeSendImage(png) }.getOrDefault(false) }
                             ?: false
-                        file != null -> runCatching { Native.nativeSendFile(file.absolutePath) }
-                            .getOrDefault(false)
+                        local != null -> runCatching { Native.nativeSendFile(local) }.getOrDefault(false)
                         else -> false
                     }
+                    // 只为发出去抄的临时文件，用完就删
+                    if (item.imagePath == null && local != null && local != ref) File(local).delete()
                     if (ok) {
                         if (item.imagePath != null) {
                             BridgeState.pushImage(item.imagePath, item.imageW, item.imageH, outgoing = true)
-                        } else if (file != null) {
-                            BridgeState.pushFile(file.name, item.fileSize, file.absolutePath, outgoing = true)
+                        } else if (ref != null) {
+                            BridgeState.pushFile(name, item.fileSize, null, outgoing = true)
                         }
                     }
                     Handler(Looper.getMainLooper()).post {
@@ -814,22 +820,38 @@ private fun ImagePreviewPage(
 }
 
 /// 后缀像不像图片：这类文件点了就进预览页，不甩给系统看图器。
-private fun isImageFile(path: String): Boolean = when (File(path).extension.lowercase()) {
-    "png", "jpg", "jpeg", "webp", "bmp", "gif", "jfif", "heic", "avif" -> true
-    else -> false
+private fun isImageName(name: String): Boolean =
+    when (name.substringAfterLast('.', "").lowercase()) {
+        "png", "jpg", "jpeg", "webp", "bmp", "gif", "jfif", "heic", "avif" -> true
+        else -> false
+    }
+
+/// 按长边降采样解码（私有路径 / content:// 都认），`inSampleSize` 只能取 2 的幂，够用就行。
+private fun decodeRefScaled(ctx: Context, ref: String, maxSide: Int): Bitmap? {
+    if (!ref.startsWith("content://")) return decodeScaled(File(ref), maxSide)
+    val uri = Uri.parse(ref)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    runCatching { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } }
+    val sample = sampleFor(bounds.outWidth, bounds.outHeight, maxSide) ?: return null
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching {
+        ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }.getOrNull()
 }
 
-/// 按长边降采样解码，`inSampleSize` 只能取 2 的幂，够用就行。
-private fun decodeScaled(path: String, maxSide: Int): Bitmap? {
+private fun decodeScaled(file: File, maxSide: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    val w = bounds.outWidth
-    val h = bounds.outHeight
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val sample = sampleFor(bounds.outWidth, bounds.outHeight, maxSide) ?: return null
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+}
+
+private fun sampleFor(w: Int, h: Int, maxSide: Int): Int? {
     if (w <= 0 || h <= 0) return null
     var sample = 1
     while (maxOf(w / sample, h / sample) > maxSide) sample *= 2
-    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    return runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull()
+    return sample
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -840,6 +862,7 @@ private fun TimelineRow(
     onClick: () -> Unit,
     onShare: (() -> Unit)? = null
 ) {
+    val ctx = LocalContext.current
     val accent = if (item.outgoing) Palette.amber else Palette.teal
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
         Box(Modifier.width(30.dp).fillMaxHeight()) {
@@ -885,7 +908,7 @@ private fun TimelineRow(
                     item.imagePath?.let { path ->
                         var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
                         LaunchedEffect(path) {
-                            bmp = withContext(Dispatchers.IO) { decodeScaled(path, 900) }
+                            bmp = withContext(Dispatchers.IO) { decodeRefScaled(ctx, path, 900) }
                         }
                         bmp?.let { b ->
                             Image(
@@ -911,7 +934,8 @@ private fun TimelineRow(
                     Text(
                         when {
                             item.isFile && item.filePath != null ->
-                                "文件 · " + humanSize(item.fileSize) + " · 点击打开"
+                                "文件 · " + humanSize(item.fileSize) +
+                                    if (item.outgoing) " · 已在电脑上" else " · 已存到下载"
                             item.isFile -> "文件 · 已在电脑上"
                             item.imagePath != null -> "图片 · ${item.imageW}×${item.imageH}"
                             item.seq > 0 -> "#${item.seq} · ${item.text.length} 字"
@@ -1297,22 +1321,39 @@ private fun humanSize(n: Long): String = when {
     else -> "%.2f GB".format(n / 1024.0 / 1024.0 / 1024.0)
 }
 
-/** 长按分享：把 app 私有目录里的文件通过 FileProvider 授权给别的 app。 */
-private fun shareFile(ctx: Context, file: File) {
+/** 长按分享：ref 可能是私有目录路径，也可能是「下载」目录的 content://。 */
+private fun shareFile(ctx: Context, ref: String, name: String = "") {
     // 和通知栏「分享」按钮走同一套构造，少一处重复
-    runCatching { ctx.startActivity(chooserFor(ctx, file)) }
-        .onFailure { toast(ctx, "分享失败：${it.message}") }
+    runCatching {
+        ctx.startActivity(chooserFor(ctx, uriOf(ctx, ref), name.ifBlank { File(ref).name }))
+    }.onFailure { toast(ctx, "分享失败：${it.message}") }
 }
 
-private fun openFile(ctx: Context, file: File) {
+private fun openFile(ctx: Context, ref: String, name: String = "") {
     runCatching {
-        val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+        val shown = name.ifBlank { File(ref).name }
         val view = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, fileMime(file))
+            setDataAndType(uriOf(ctx, ref), mimeOfName(shown))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(view)
     }.onFailure { toast(ctx, "没有能打开它的 app") }
+}
+
+/**
+ * nativeSendFile 只认真实路径，content:// 先抄一份到 cache 再发。
+ * 文件名保留原名，电脑端靠后缀决定落盘名字。
+ */
+private fun materialize(ctx: Context, ref: String, name: String): String? {
+    if (!ref.startsWith("content://")) return ref
+    val tmp = File(ctx.cacheDir, "resend-" + System.currentTimeMillis() + "-" + name.ifBlank { "file" })
+    val ok = runCatching {
+        ctx.contentResolver.openInputStream(Uri.parse(ref))?.use { input ->
+            tmp.outputStream().use { input.copyTo(it) }
+        } ?: error("打不开 $ref")
+        true
+    }.getOrDefault(false)
+    return if (ok) tmp.absolutePath else null
 }
 
 private fun readClipboard(ctx: Context): String? {

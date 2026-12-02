@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import androidx.core.content.FileProvider
 import java.io.File
 
 /**
@@ -19,13 +18,13 @@ import java.io.File
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val path = intent?.getStringExtra(EXTRA_PATH).orEmpty()
-        if (path.isNotBlank()) {
-            val f = File(path)
-            if (f.exists()) {
-                runCatching {
-                    startActivity(chooserFor(this, f))
-                }
+        val ref = intent?.getStringExtra(EXTRA_PATH).orEmpty()
+        val name = intent?.getStringExtra(EXTRA_NAME).orEmpty()
+        if (ref.isNotBlank()) {
+            runCatching {
+                // 收到的文件现在落在「下载」目录，ref 可能是 content:// 也可能还是私有路径
+                val uri = uriOf(this, ref)
+                startActivity(chooserFor(this, uri, name.ifBlank { File(ref).name }))
             }
         }
         finish()
@@ -33,11 +32,13 @@ class ShareActivity : Activity() {
 
     companion object {
         const val EXTRA_PATH = "top.ieop.clipbridge.extra.SHARE_PATH"
+        const val EXTRA_NAME = "top.ieop.clipbridge.extra.SHARE_NAME"
 
         /** 通知按钮用：给这条通知挂一个「分享」动作。requestCode 按路径区分，别互相覆盖。 */
-        fun pending(ctx: Context, path: String): android.app.PendingIntent {
+        fun pending(ctx: Context, path: String, name: String = ""): android.app.PendingIntent {
             val i = Intent(ctx, ShareActivity::class.java)
                 .putExtra(EXTRA_PATH, path)
+                .putExtra(EXTRA_NAME, name)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             return android.app.PendingIntent.getActivity(
                 ctx,
@@ -49,15 +50,17 @@ class ShareActivity : Activity() {
     }
 }
 
-/** app 私有目录里的文件 → 系统分享面板的 Intent（调用方负责 startActivity）。 */
-internal fun chooserFor(ctx: Context, file: File): Intent {
-    val uri: Uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+internal fun chooserFor(ctx: Context, file: File): Intent =
+    chooserFor(ctx, uriOf(ctx, file.absolutePath), file.name)
+
+/** 文件 → 系统分享面板的 Intent（调用方负责 startActivity）。 */
+internal fun chooserFor(ctx: Context, uri: Uri, name: String): Intent {
     val send = Intent(Intent.ACTION_SEND).apply {
-        type = fileMime(file)
+        type = mimeOfName(name)
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    return Intent.createChooser(send, "分享 ${file.name}")
+    return Intent.createChooser(send, "分享 $name")
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         .also { chooser ->
             // 部分国产 ROM 只认 chooser 这一层的授权，两边都给上更稳
@@ -65,8 +68,10 @@ internal fun chooserFor(ctx: Context, file: File): Intent {
         }
 }
 
-internal fun fileMime(file: File): String {
-    val ext = file.extension.lowercase()
+internal fun fileMime(file: File): String = mimeOfName(file.name)
+
+internal fun mimeOfName(name: String): String {
+    val ext = name.substringAfterLast('.', "").lowercase()
     return when (ext) {
         "jpg", "jpeg" -> "image/jpeg"
         "png" -> "image/png"
