@@ -19,7 +19,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, LineTo, MoveToEx, Polygon,
     GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, NULL_BRUSH, NULL_PEN, SetBkMode, SetTextColor, DT_CENTER,
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
-    DT_RIGHT, DT_END_ELLIPSIS, BitBlt, SRCCOPY,
+    DT_RIGHT, DT_END_ELLIPSIS, BitBlt, SRCCOPY, SaveDC, RestoreDC, IntersectClipRect,
+    DT_WORDBREAK, DT_NOPREFIX, DT_EXPANDTABS, DT_CALCRECT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -74,6 +75,8 @@ const C_FAINT: u32 = 0x0066_5B52; // #525B66
 const C_TEAL: u32 = 0x00C0_D37B; // #7BD3C0
 const C_AMBER: u32 = 0x005B_B9F5; // #F5B95B
 const C_BORDER: u32 = 0x0032_2318; // #182332
+/// 弹窗正文区的「下沉」底色：比面板暗一档，和列表里的卡片区分开
+const C_SUNK: u32 = 0x0012_0A06; // #060A12
 
 // 两块热区各自的底色，靠色相区分，不再用一条分隔线硬切
 const C_ROW_HOVER: u32 = 0x00281D12; // #121D28
@@ -229,6 +232,12 @@ pub struct App {
     zone_hover: AtomicIsize,
     /// 底部浮动提示，1.2 秒后清掉
     hint: Mutex<Option<String>>,
+    /// 多行文本的详情弹窗：Some(完整文本)。单行点一下还是直接复制，不弹。
+    detail: Mutex<Option<String>>,
+    /// 详情弹窗的正文滚动量（负值向上）
+    detail_scroll: AtomicIsize,
+    /// 正文最大滚动量：绘制时按真实文字高度算出来，滚轮据此夹取
+    detail_max: AtomicIsize,
     /// 本机 EndpointId：窗口里能看、能一键复制，手机端配对要用它
     self_id: Mutex<String>,
     /// 鼠标是否停在那枚「本机 ID」胶囊上
@@ -280,9 +289,27 @@ impl App {
             hover: AtomicIsize::new(-1),
             zone_hover: AtomicIsize::new(0),
             hint: Mutex::new(None),
+            detail: Mutex::new(None),
+            detail_scroll: AtomicIsize::new(0),
+            detail_max: AtomicIsize::new(0),
             self_id: Mutex::new(String::new()),
             id_hover: AtomicIsize::new(0),
         }
+    }
+
+    /// 打开文本详情；列表里多行文本不再「一点就把几屏字塞进剪贴板」。
+    pub fn open_detail(&self, text: &str) {
+        self.detail_scroll.store(0, Ordering::Relaxed);
+        self.detail_max.store(0, Ordering::Relaxed);
+        *self.detail.lock().unwrap() = Some(text.to_string());
+    }
+
+    pub fn close_detail(&self) {
+        *self.detail.lock().unwrap() = None;
+    }
+
+    fn detail_text(&self) -> Option<String> {
+        self.detail.lock().unwrap().clone()
     }
 
     /// 网络线程建好端点后把本机 ID 交进来（标题行那枚胶囊是唯一的展示入口）。
@@ -982,11 +1009,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             if is_hist {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
-                scroll_by(&*app, hwnd, -(delta / 120) * 3);
+                if (*app).detail_text().is_some() {
+                    // 弹窗开着时滚轮只翻正文，不动列表
+                    scroll_detail(&*app, hwnd, -(delta / 120) * 3);
+                } else {
+                    scroll_by(&*app, hwnd, -(delta / 120) * 3);
+                }
             }
             0
         }
         WM_MOUSEMOVE => {
+            if is_hist && (*app).detail_text().is_some() {
+                return 0;
+            }
             if is_hist {
                 let pt = POINT {
                     x: (((lp & 0xFFFF) as i16) as i32),
@@ -1045,6 +1080,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if is_hist {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
+                if (*app).detail_text().is_some() {
+                    click_detail(&*app, hwnd, rc.right, rc.bottom, lp);
+                    return 0;
+                }
                 let card = zone_rects(rc.right);
                 let (x, y) = (((lp & 0xFFFF) as i16) as i32, (((lp >> 16) & 0xFFFF) as i16) as i32);
                 let pt = POINT { x, y };
@@ -1115,7 +1154,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if wp == VK_DELETE as usize {
                     delete_rows(&*app, hwnd);
                 } else if wp == VK_ESCAPE as usize {
-                    if (*app).clear_selection() {
+                    if (*app).detail_text().is_some() {
+                        (*app).close_detail();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if (*app).clear_selection() {
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 } else if wp == VK_A as usize && ctrl {
@@ -1293,6 +1335,49 @@ fn badge_rect(width: i32) -> RECT {
         top: 18,
         right: width - 16,
         bottom: 46,
+    }
+}
+
+/// 文本详情面板的几何：居中偏上一点，太靠下会被任务栏挡住。
+fn detail_rect(w: i32, h: i32) -> RECT {
+    let dw = (w - 120).clamp(320, 680);
+    let dh = (h - 150).clamp(220, 460);
+    let left = (w - dw) / 2;
+    let top = ((h - dh) / 2 - 10).max(70);
+    RECT {
+        left,
+        top,
+        right: left + dw,
+        bottom: top + dh,
+    }
+}
+
+/// 详情面板底部两枚按钮：(复制, 关闭)
+fn detail_buttons(panel: RECT) -> (RECT, RECT) {
+    let h = 30;
+    let copy = RECT {
+        left: panel.left + 16,
+        top: panel.bottom - 16 - h,
+        right: panel.left + 16 + 76,
+        bottom: panel.bottom - 16,
+    };
+    let close = RECT {
+        left: panel.right - 16 - 76,
+        top: copy.top,
+        right: panel.right - 16,
+        bottom: copy.bottom,
+    };
+    (copy, close)
+}
+
+/// 详情正文区：标题一行 + 正文 + 底部按钮
+fn detail_body(panel: RECT) -> RECT {
+    let (copy, _) = detail_buttons(panel);
+    RECT {
+        left: panel.left + 16,
+        top: panel.top + 46,
+        right: panel.right - 16,
+        bottom: copy.top - 12,
     }
 }
 
@@ -1851,6 +1936,11 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
     }
     drop(rows);
 
+    // 文本详情弹窗：铺在列表之上、提示之下
+    if let Some(text) = app.detail_text() {
+        draw_detail(hdc, app, &text, w, h);
+    }
+
     // 浮动提示：复制成功之类，1.2 秒自动消失
     if let Some(text) = app.hint.lock().unwrap().clone() {
         let tw = 200;
@@ -1868,6 +1958,145 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
             small_font(),
             C_TEAL,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+    }
+}
+
+/// 文本详情：标题（行数/字数）+ 可滚动的正文 + 「复制」「关闭」。
+unsafe fn draw_detail(hdc: HDC, app: &App, text: &str, w: i32, h: i32) {
+    let panel = detail_rect(w, h);
+    let lines = text.lines().count().max(1);
+    let chars = text.chars().count();
+
+    // 阴影 + 面板：深色底上再压一层更暗的描边，弹窗才「浮」得起来
+    let shadow = RECT {
+        left: panel.left + 6,
+        top: panel.top + 8,
+        right: panel.right + 6,
+        bottom: panel.bottom + 8,
+    };
+    fill_round(hdc, shadow, 0x000A_0F14, 0x000A_0F14, 10);
+    fill_round(hdc, panel, C_PANEL, C_BORDER, 10);
+
+    text_in(
+        hdc,
+        &format!("文本 · {lines} 行 · {chars} 字"),
+        RECT {
+            left: panel.left + 16,
+            top: panel.top + 12,
+            right: panel.right - 16,
+            bottom: panel.top + 42,
+        },
+        small_font(),
+        C_DIM,
+        DT_SINGLELINE | DT_VCENTER,
+    );
+
+    // 正文：先把整段算一遍高度，再按滚动量裁剪绘制
+    let body = detail_body(panel);
+    let pad = 12;
+    let inner = RECT {
+        left: body.left + pad,
+        top: body.top + pad,
+        right: body.right - pad,
+        bottom: body.top + pad,
+    };
+    let mut measure = inner;
+    let wide_text = wide(text);
+    SelectObject(hdc, ui_font() as _);
+    DrawTextW(
+        hdc,
+        wide_text.as_ptr(),
+        -1,
+        &mut measure,
+        DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+    );
+    let total_h = (measure.bottom - measure.top).max(1);
+    let view_h = (body.bottom - body.top - pad * 2).max(1);
+    let max_scroll = (total_h - view_h).max(0) as isize;
+    app.detail_max.store(max_scroll, Ordering::Relaxed);
+    let scroll = app
+        .detail_scroll
+        .load(Ordering::Relaxed)
+        .clamp(-max_scroll, 0);
+
+    fill_round(hdc, body, C_SUNK, C_BORDER, 6);
+    let saved = SaveDC(hdc);
+    IntersectClipRect(hdc, body.left + 1, body.top + 1, body.right - 1, body.bottom - 1);
+    let draw = RECT {
+        left: body.left + pad,
+        top: body.top + pad + scroll as i32,
+        right: body.right - pad,
+        bottom: body.top + pad + scroll as i32 + total_h,
+    };
+    text_in(
+        hdc,
+        text,
+        draw,
+        ui_font(),
+        C_INK,
+        DT_WORDBREAK | DT_NOPREFIX | DT_EXPANDTABS,
+    );
+    RestoreDC(hdc, saved);
+
+    if max_scroll > 0 {
+        // 右侧一条细滚动条：只在内容超出一屏时出现
+        let track = RECT {
+            left: body.right - 6,
+            top: body.top + 6,
+            right: body.right - 3,
+            bottom: body.bottom - 6,
+        };
+        fill_round(hdc, track, C_BORDER, C_BORDER, 2);
+        let track_h = (track.bottom - track.top).max(1);
+        let thumb_h = ((track_h as f32 * view_h as f32 / total_h as f32) as i32).clamp(18, track_h);
+        let offset = ((-scroll) as f32 / max_scroll as f32 * (track_h - thumb_h) as f32) as i32;
+        let thumb = RECT {
+            left: track.left,
+            top: track.top + offset.clamp(0, track_h - thumb_h),
+            right: track.right,
+            bottom: track.top + offset.clamp(0, track_h - thumb_h) + thumb_h,
+        };
+        fill_round(hdc, thumb, C_FAINT, C_FAINT, 2);
+    }
+
+    let (copy, close) = detail_buttons(panel);
+    fill_round(hdc, copy, 0x002B_4314, C_TEAL, 6);
+    text_in(
+        hdc,
+        "复制",
+        copy,
+        small_font(),
+        C_TEAL,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    fill_round(hdc, close, C_PANEL, C_BORDER, 6);
+    text_in(
+        hdc,
+        "关闭",
+        close,
+        small_font(),
+        C_DIM,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    {
+        text_in(
+            hdc,
+            if max_scroll > 0 {
+                "滚轮翻页 · Esc 关闭"
+            } else {
+                "Esc 关闭"
+            },
+            RECT {
+                left: copy.right + 12,
+                top: copy.top,
+                right: close.left - 12,
+                bottom: copy.bottom,
+            },
+            small_font(),
+            C_FAINT,
+            DT_SINGLELINE | DT_VCENTER | DT_CENTER,
         );
     }
 }
@@ -2097,7 +2326,15 @@ unsafe fn refresh_rows(app: &App, hwnd: HWND) -> bool {
             mtime: it.mtime,
             outgoing,
             title: head.trim().replace('\t', " "),
-            meta: format!("{meta_head} · {}", fmt_time(it.mtime)),
+            meta: {
+                // 多行文本在列表里只露一行，补个行数，点开才是全文
+                let lines = it.text.lines().count();
+                if lines > 1 {
+                    format!("{meta_head} · {lines} 行 · {}", fmt_time(it.mtime))
+                } else {
+                    format!("{meta_head} · {}", fmt_time(it.mtime))
+                }
+            },
         });
     }
 
@@ -2273,6 +2510,49 @@ fn human_size(n: u64) -> String {
 
 
 /// 点一行：文本 → 复制到剪贴板；文件 → 点右侧文件夹图标打开所在目录，点其它地方打开文件。
+/// 详情弹窗开着时的一次点击：按钮照做，面板外的空白处点一下就关。
+unsafe fn click_detail(app: &App, hwnd: HWND, w: i32, h: i32, lp: LPARAM) {
+    let pt = POINT {
+        x: (((lp & 0xFFFF) as i16) as i32),
+        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+    };
+    let panel = detail_rect(w, h);
+    if !hit(&panel, pt) {
+        app.close_detail();
+        InvalidateRect(hwnd, ptr::null(), 0);
+        return;
+    }
+    let (copy, close) = detail_buttons(panel);
+    if hit(&copy, pt) {
+        if let Some(text) = app.detail_text() {
+            if write_clipboard(&text) {
+                app.set_hint(&format!("已复制 · {} 字", text.chars().count()));
+                app.close_detail();
+            } else {
+                app.set_hint("复制失败，剪贴板被占用");
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    } else if hit(&close, pt) {
+        app.close_detail();
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
+/// 详情正文按行滚动（一行约 21px，滚轮一格 3 行）。
+unsafe fn scroll_detail(app: &App, hwnd: HWND, lines: i32) {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let line_h = 21;
+    let max_scroll = app.detail_max.load(Ordering::Relaxed).max(0) as isize;
+    let cur = app.detail_scroll.load(Ordering::Relaxed);
+    let next = (cur + (lines * line_h) as isize).clamp(-max_scroll, 0);
+    if next != cur {
+        app.detail_scroll.store(next, Ordering::Relaxed);
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
 unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
     let idx = row_at(app, {
         let mut rc: RECT = std::mem::zeroed();
@@ -2285,7 +2565,14 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
     let action = {
         let rows = app.rows.lock().unwrap();
         match rows.get(idx as usize).map(|r| &r.kind) {
-            Some(RowKind::Text { text, .. }) => Some(Action::Copy(text.clone())),
+            Some(RowKind::Text { text, .. }) => {
+                if text.lines().count() > 1 {
+                    // 多行文本点开先看，复制交给面板里的按钮 —— 免得一点就把几屏字灌进剪贴板
+                    Some(Action::Detail(text.clone()))
+                } else {
+                    Some(Action::Copy(text.clone()))
+                }
+            }
             Some(RowKind::Image { path, .. }) => {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -2310,6 +2597,10 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
         }
     };
     match action {
+        Some(Action::Detail(t)) => {
+            app.open_detail(&t);
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
         Some(Action::Copy(t)) => {
             if write_clipboard(&t) {
                 app.set_hint("已复制到剪贴板");
@@ -2355,6 +2646,8 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
 
 enum Action {
     Copy(String),
+    /// 多行文本：弹出详情面板，不直接复制
+    Detail(String),
     CopyImage(PathBuf),
     OpenDir(PathBuf),
     OpenFile(PathBuf),
