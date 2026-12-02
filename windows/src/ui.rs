@@ -238,10 +238,21 @@ pub struct App {
     detail_scroll: AtomicIsize,
     /// 正文最大滚动量：绘制时按真实文字高度算出来，滚轮据此夹取
     detail_max: AtomicIsize,
+    /// 图片预览：点图片（或图片类型的文件）进来的大图面板
+    preview: Mutex<Option<Preview>>,
     /// 本机 EndpointId：窗口里能看、能一键复制，手机端配对要用它
     self_id: Mutex<String>,
     /// 鼠标是否停在那枚「本机 ID」胶囊上
     id_hover: AtomicIsize,
+}
+
+/// 预览中的图：已经缩到长边 ≤1600 的位图 + 原始尺寸，面板里再按窗口大小贴合。
+pub struct Preview {
+    path: PathBuf,
+    name: String,
+    src_w: u32,
+    src_h: u32,
+    bmp: clipimg::Thumb,
 }
 
 /// 交给网络线程的一份待发内容：文本走 store 排队，图片直接带着 PNG 字节走。
@@ -292,6 +303,7 @@ impl App {
             detail: Mutex::new(None),
             detail_scroll: AtomicIsize::new(0),
             detail_max: AtomicIsize::new(0),
+            preview: Mutex::new(None),
             self_id: Mutex::new(String::new()),
             id_hover: AtomicIsize::new(0),
         }
@@ -302,6 +314,42 @@ impl App {
         self.detail_scroll.store(0, Ordering::Relaxed);
         self.detail_max.store(0, Ordering::Relaxed);
         *self.detail.lock().unwrap() = Some(text.to_string());
+    }
+
+    /// 打开图片预览。解码失败只给提示，不弹空面板。
+    pub fn open_preview(&self, path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "图片".to_string());
+        let Some((bmp, src_w, src_h)) = (unsafe { clipimg::make_fit(path, 1600) }) else {
+            self.set_hint("这张图打不开（格式不认识或文件坏了）");
+            return false;
+        };
+        if let Some(old) = self.preview.lock().unwrap().replace(Preview {
+            path: path.to_path_buf(),
+            name,
+            src_w,
+            src_h,
+            bmp,
+        }) {
+            unsafe { old.bmp.destroy() };
+        }
+        true
+    }
+
+    fn close_preview(&self) -> bool {
+        let taken = self.preview.lock().unwrap().take();
+        if let Some(p) = taken {
+            unsafe { p.bmp.destroy() };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn preview_open(&self) -> bool {
+        self.preview.lock().unwrap().is_some()
     }
 
     pub fn close_detail(&self) {
@@ -1009,7 +1057,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             if is_hist {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
-                if (*app).detail_text().is_some() {
+                if (*app).preview_open() {
+                    // 预览面板开着：滚轮不做别的，免得列表在背后偷偷滚
+                } else if (*app).detail_text().is_some() {
                     // 弹窗开着时滚轮只翻正文，不动列表
                     scroll_detail(&*app, hwnd, -(delta / 120) * 3);
                 } else {
@@ -1019,7 +1069,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSEMOVE => {
-            if is_hist && (*app).detail_text().is_some() {
+            if is_hist && ((*app).detail_text().is_some() || (*app).preview_open()) {
                 return 0;
             }
             if is_hist {
@@ -1080,6 +1130,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if is_hist {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
+                if (*app).preview_open() {
+                    click_preview(&*app, hwnd, rc.right, rc.bottom, lp);
+                    return 0;
+                }
                 if (*app).detail_text().is_some() {
                     click_detail(&*app, hwnd, rc.right, rc.bottom, lp);
                     return 0;
@@ -1154,7 +1208,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if wp == VK_DELETE as usize {
                     delete_rows(&*app, hwnd);
                 } else if wp == VK_ESCAPE as usize {
-                    if (*app).detail_text().is_some() {
+                    if (*app).preview_open() {
+                        (*app).close_preview();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if (*app).detail_text().is_some() {
                         (*app).close_detail();
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if (*app).clear_selection() {
@@ -1338,7 +1395,68 @@ fn badge_rect(width: i32) -> RECT {
     }
 }
 
-/// 文本详情面板的几何：居中偏上一点，太靠下会被任务栏挡住。
+/// 图片预览面板：几乎铺满窗口，留出边距放标题和按钮。
+fn preview_rect(w: i32, h: i32) -> RECT {
+    let pw = (w - 64).clamp(360, w);
+    let ph = (h - 80).clamp(260, h);
+    let left = (w - pw) / 2;
+    let top = ((h - ph) / 2).max(24);
+    RECT {
+        left,
+        top,
+        right: left + pw,
+        bottom: top + ph,
+    }
+}
+
+/// 预览面板底部三枚按钮：(复制, 打开目录, 关闭)
+fn preview_buttons(panel: RECT) -> (RECT, RECT, RECT) {
+    let h = 30;
+    let top = panel.bottom - 16 - h;
+    let copy = RECT {
+        left: panel.left + 16,
+        top,
+        right: panel.left + 16 + 76,
+        bottom: panel.bottom - 16,
+    };
+    let dir = RECT {
+        left: copy.right + 8,
+        top,
+        right: copy.right + 8 + 88,
+        bottom: copy.bottom,
+    };
+    let close = RECT {
+        left: panel.right - 16 - 76,
+        top,
+        right: panel.right - 16,
+        bottom: copy.bottom,
+    };
+    (copy, dir, close)
+}
+
+/// 图片显示区：标题下沿到按钮上沿。
+fn preview_body(panel: RECT) -> RECT {
+    let (copy, _, _) = preview_buttons(panel);
+    RECT {
+        left: panel.left + 16,
+        top: panel.top + 46,
+        right: panel.right - 16,
+        bottom: copy.top - 12,
+    }
+}
+
+/// 是不是图片文件（手机发来的文件只要后缀像图片，点开就是预览而不是交给系统）
+fn is_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "jfif" | "avif"
+    )
+}
+
+/// 文本详情面板的几何：居中偏上一点，太靠任务栏会被挡住。
 fn detail_rect(w: i32, h: i32) -> RECT {
     let dw = (w - 120).clamp(320, 680);
     let dh = (h - 150).clamp(220, 460);
@@ -1936,6 +2054,11 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
     }
     drop(rows);
 
+    // 图片预览：铺在列表之上、提示之下
+    if let Some(p) = app.preview.lock().unwrap().as_ref() {
+        draw_preview(hdc, p, w, h);
+    }
+
     // 文本详情弹窗：铺在列表之上、提示之下
     if let Some(text) = app.detail_text() {
         draw_detail(hdc, app, &text, w, h);
@@ -1960,6 +2083,83 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
         );
     }
+}
+
+/// 图片预览：大图铺满面板、等比贴合；底部「复制」「打开目录」「关闭」。
+unsafe fn draw_preview(hdc: HDC, p: &Preview, w: i32, h: i32) {
+    let panel = preview_rect(w, h);
+    let shadow = RECT {
+        left: panel.left + 6,
+        top: panel.top + 8,
+        right: panel.right + 6,
+        bottom: panel.bottom + 8,
+    };
+    fill_round(hdc, shadow, 0x000A_0F14, 0x000A_0F14, 10);
+    fill_round(hdc, panel, C_PANEL, C_BORDER, 10);
+
+    text_in(
+        hdc,
+        &format!("{} · {}×{}", p.name, p.src_w, p.src_h),
+        RECT {
+            left: panel.left + 16,
+            top: panel.top + 12,
+            right: panel.right - 90,
+            bottom: panel.top + 42,
+        },
+        small_font(),
+        C_INK,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    text_in(
+        hdc,
+        "Esc 关闭",
+        RECT {
+            left: panel.right - 96,
+            top: panel.top + 12,
+            right: panel.right - 16,
+            bottom: panel.top + 42,
+        },
+        small_font(),
+        C_FAINT,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+    );
+
+    let body = preview_body(panel);
+    fill_round(hdc, body, C_SUNK, C_BORDER, 6);
+    // 棋盘格就不铺了：深色底 + 居中等比，透明 PNG 的暗边在深色里也看不出来
+    let saved = SaveDC(hdc);
+    IntersectClipRect(hdc, body.left + 1, body.top + 1, body.right - 1, body.bottom - 1);
+    clipimg::draw_thumb(hdc, &p.bmp, body);
+    RestoreDC(hdc, saved);
+
+    let (copy, dir, close) = preview_buttons(panel);
+    fill_round(hdc, copy, 0x002B_4314, C_TEAL, 6);
+    text_in(
+        hdc,
+        "复制",
+        copy,
+        small_font(),
+        C_TEAL,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    fill_round(hdc, dir, C_PANEL, C_BORDER, 6);
+    text_in(
+        hdc,
+        "打开目录",
+        dir,
+        small_font(),
+        C_DIM,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    fill_round(hdc, close, C_PANEL, C_BORDER, 6);
+    text_in(
+        hdc,
+        "关闭",
+        close,
+        small_font(),
+        C_DIM,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
 }
 
 /// 文本详情：标题（行数/字数）+ 可滚动的正文 + 「复制」「关闭」。
@@ -2553,6 +2753,72 @@ unsafe fn scroll_detail(app: &App, hwnd: HWND, lines: i32) {
     }
 }
 
+/// 在资源管理器里定位到这个文件。
+unsafe fn open_in_explorer(hwnd: HWND, path: &Path) {
+    let explorer = wide("explorer.exe");
+    let args = format!("/select,\"{}\"", path.display());
+    ShellExecuteW(
+        hwnd,
+        ptr::null(),
+        explorer.as_ptr(),
+        wide(&args).as_ptr(),
+        ptr::null(),
+        SW_SHOWNORMAL,
+    );
+}
+
+/// 把图片文件塞进剪贴板（PNG/JPEG/WEBP/GIF 都认）。
+unsafe fn copy_image_to_clip(app: &App, path: &Path) -> bool {
+    match std::fs::read(path).ok().and_then(|b| clipimg::decode_any(&b)) {
+        Some(bmp) => {
+            if clipimg::write_clipboard(&bmp) {
+                app.set_hint(&format!("已复制图片 {}×{}", bmp.w, bmp.h));
+                true
+            } else {
+                app.set_hint("复制失败，剪贴板被占用");
+                false
+            }
+        }
+        None => {
+            app.set_hint("这张图读不出来");
+            false
+        }
+    }
+}
+
+/// 预览面板开着时的一次点击：按钮照做，面板外点一下就关。
+unsafe fn click_preview(app: &App, hwnd: HWND, w: i32, h: i32, lp: LPARAM) {
+    let pt = POINT {
+        x: (((lp & 0xFFFF) as i16) as i32),
+        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+    };
+    let panel = preview_rect(w, h);
+    if !hit(&panel, pt) {
+        app.close_preview();
+        InvalidateRect(hwnd, ptr::null(), 0);
+        return;
+    }
+    let (copy, dir, close) = preview_buttons(panel);
+    if hit(&copy, pt) {
+        let path = app.preview.lock().unwrap().as_ref().map(|p| p.path.clone());
+        if let Some(path) = path {
+            if copy_image_to_clip(app, &path) {
+                app.close_preview();
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    } else if hit(&dir, pt) {
+        let path = app.preview.lock().unwrap().as_ref().map(|p| p.path.clone());
+        if let Some(path) = path {
+            open_in_explorer(hwnd, &path);
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    } else if hit(&close, pt) {
+        app.close_preview();
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
 unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
     let idx = row_at(app, {
         let mut rc: RECT = std::mem::zeroed();
@@ -2580,7 +2846,7 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
                 if pt.x >= r.right - 44 {
                     Some(Action::OpenDir(path.clone()))
                 } else {
-                    Some(Action::CopyImage(path.clone()))
+                    Some(Action::Preview(path.clone()))
                 }
             }
             Some(RowKind::File { path, .. }) => {
@@ -2589,6 +2855,9 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
                 let r = row_rect(rc.right, idx as i32, app.scroll.load(Ordering::Relaxed) as i32);
                 if pt.x >= r.right - 44 {
                     Some(Action::OpenDir(path.clone()))
+                } else if is_image_path(path) {
+                    // 后缀是图片的文件（手机发来的 jpg/heic 截图之类）也进预览，不甩给系统看图器
+                    Some(Action::Preview(path.clone()))
                 } else {
                     Some(Action::OpenFile(path.clone()))
                 }
@@ -2608,28 +2877,15 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
                 app.set_hint("复制失败，剪贴板被占用");
             }
         }
-        Some(Action::CopyImage(p)) => match std::fs::read(&p).ok().and_then(|b| clipimg::decode_png(&b)) {
-            Some(bmp) => {
-                if clipimg::write_clipboard(&bmp) {
-                    app.set_hint(&format!("已复制图片 {}×{}", bmp.w, bmp.h));
-                } else {
-                    app.set_hint("复制失败，剪贴板被占用");
-                }
-            }
-            None => app.set_hint("这张图读不出来"),
-        },
-        Some(Action::OpenDir(p)) => {
-            let explorer = wide("explorer.exe");
-            let args = format!("/select,\"{}\"", p.display());
-            ShellExecuteW(
-                hwnd,
-                ptr::null(),
-                explorer.as_ptr(),
-                wide(&args).as_ptr(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            );
+        Some(Action::Preview(p)) => {
+            app.open_preview(&p);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            return;
         }
+        Some(Action::CopyImage(p)) => {
+            copy_image_to_clip(app, &p);
+        }
+        Some(Action::OpenDir(p)) => open_in_explorer(hwnd, &p),
         Some(Action::OpenFile(p)) => {
             ShellExecuteW(
                 hwnd,
@@ -2648,6 +2904,8 @@ enum Action {
     Copy(String),
     /// 多行文本：弹出详情面板，不直接复制
     Detail(String),
+    /// 图片（含图片类型的文件）：弹出预览面板，复制放面板里
+    Preview(PathBuf),
     CopyImage(PathBuf),
     OpenDir(PathBuf),
     OpenFile(PathBuf),

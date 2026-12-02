@@ -450,15 +450,8 @@ impl Thumb {
     }
 }
 
-/// 从 PNG 文件生成缩略图（长边 `max` 像素，最近邻采样——缩略图够用，也不必引 `image`）。
-pub unsafe fn make_thumb(path: &Path, max: i32) -> Option<Thumb> {
-    let bytes = std::fs::read(path).ok()?;
-    let src = decode_png(&bytes)?;
-    let (sw, sh) = (src.w as i32, src.h as i32);
-    let scale = (max as f32 / sw.max(sh) as f32).min(1.0);
-    let tw = ((sw as f32 * scale).round() as i32).max(1);
-    let th = ((sh as f32 * scale).round() as i32).max(1);
-
+/// 建一张自上而下的 32bpp DIB，返回 (位图, 内存 DC, 像素指针)。
+unsafe fn new_dib(w: i32, h: i32) -> Option<(isize, isize, *mut u8)> {
     let dc = CreateCompatibleDC(std::ptr::null_mut());
     if dc.is_null() {
         return None;
@@ -466,8 +459,8 @@ pub unsafe fn make_thumb(path: &Path, max: i32) -> Option<Thumb> {
     let mut info: BITMAPINFO = std::mem::zeroed();
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: tw,
-        biHeight: -th, // 负高度 = 自上而下，和我们拼像素的顺序一致
+        biWidth: w,
+        biHeight: -h, // 负高度 = 自上而下，和我们拼像素的顺序一致
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB,
@@ -483,26 +476,74 @@ pub unsafe fn make_thumb(path: &Path, max: i32) -> Option<Thumb> {
         DeleteDC(dc);
         return None;
     }
-    let dst = bits as *mut u8;
+    let old = SelectObject(dc, hbmp as _);
+    if !old.is_null() {
+        // 首次 SelectObject 的返回值是 DC 原来的位图，不用还回去
+    }
+    Some((hbmp as isize, dc as isize, bits as *mut u8))
+}
+
+/// RGBA（自上而下）按最近邻缩放后塞进 DIB。缩略图够用，预览图走 `make_fit`。
+unsafe fn nearest_dib(src: &Bitmap, tw: i32, th: i32) -> Option<Thumb> {
+    let (sw, sh) = (src.w as i32, src.h as i32);
+    let (hbmp, dc, bits) = new_dib(tw, th)?;
     for y in 0..th as usize {
         let sy = (y * sh as usize / th as usize).min(sh as usize - 1);
         for x in 0..tw as usize {
             let sx = (x * sw as usize / tw as usize).min(sw as usize - 1);
             let s = (sy * sw as usize + sx) * 4;
             let d = (y * tw as usize + x) * 4;
-            *dst.add(d) = src.rgba[s + 2];
-            *dst.add(d + 1) = src.rgba[s + 1];
-            *dst.add(d + 2) = src.rgba[s];
-            *dst.add(d + 3) = 255;
+            *bits.add(d) = src.rgba[s + 2];
+            *bits.add(d + 1) = src.rgba[s + 1];
+            *bits.add(d + 2) = src.rgba[s];
+            *bits.add(d + 3) = 255;
         }
     }
-    SelectObject(dc, hbmp as _);
     Some(Thumb {
-        hbmp: hbmp as isize,
-        dc: dc as isize,
+        hbmp,
+        dc,
         w: tw,
         h: th,
     })
+}
+
+/// 从 PNG 文件生成缩略图（长边 `max` 像素，最近邻采样——缩略图够用，也不必引 `image`）。
+pub unsafe fn make_thumb(path: &Path, max: i32) -> Option<Thumb> {
+    let bytes = std::fs::read(path).ok()?;
+    let src = decode_png(&bytes)?;
+    let (sw, sh) = (src.w as i32, src.h as i32);
+    let scale = (max as f32 / sw.max(sh) as f32).min(1.0);
+    let tw = ((sw as f32 * scale).round() as i32).max(1);
+    let th = ((sh as f32 * scale).round() as i32).max(1);
+    nearest_dib(&src, tw, th)
+}
+
+/// 预览用大图：GIF/WEBP/JPEG 都认，长边超过 `max` 就用 Lanczos 缩一次，
+/// 画到面板上再靠 StretchBlt 微调——比最近邻的锯齿好看得多。
+pub unsafe fn make_fit(path: &Path, max: i32) -> Option<(Thumb, u32, u32)> {
+    let bytes = std::fs::read(path).ok()?;
+    let src = decode_any(&bytes)?;
+    let (sw, sh) = (src.w as i32, src.h as i32);
+    let (ow, oh) = (src.w, src.h);
+    let scale = (max as f32 / sw.max(sh) as f32).min(1.0);
+    let tw = ((sw as f32 * scale).round() as i32).max(1);
+    let th = ((sh as f32 * scale).round() as i32).max(1);
+    if tw == sw && th == sh {
+        return nearest_dib(&src, tw, th).map(|t| (t, ow, oh));
+    }
+    let rgba = image::RgbaImage::from_raw(sw as u32, sh as u32, src.rgba.clone())?;
+    let small = image::imageops::resize(
+        &rgba,
+        tw as u32,
+        th as u32,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let flat = Bitmap {
+        rgba: small.into_raw(),
+        w: tw as u32,
+        h: th as u32,
+    };
+    nearest_dib(&flat, tw, th).map(|t| (t, ow, oh))
 }
 
 /// 把缩略图贴到 `box_` 里（等比居中，多余留白）。
