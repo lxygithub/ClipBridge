@@ -25,6 +25,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +60,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -255,6 +261,8 @@ private fun ChannelScreen(
 
     var settingsOpen by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<ClipItem?>(null) }
+    // 图片预览是独立页面：和电脑页同一套做法，整页接管，返回键也回得去
+    var preview by remember { mutableStateOf<ClipItem?>(null) }
 
     val connected = state == "connected"
     val accent = if (connected) Palette.teal else Color(0xFF8795A4)
@@ -283,6 +291,22 @@ private fun ChannelScreen(
                 toast(ctx, if (ok) "已发送，等待电脑校验" else "发送失败：未连接")
             }
         }.start()
+    }
+
+    // 图片预览是整页，不是弹窗：返回键/左上角 ‹ 都能回来
+    val previewing = preview
+    if (previewing != null) {
+        ImagePreviewPage(
+            item = previewing,
+            peer = pcName,
+            onClose = { preview = null },
+            onSent = { preview = null },
+            onRemove = {
+                BridgeState.items.value = BridgeState.items.value.filterNot { it.ts == previewing.ts }
+                preview = null
+            }
+        )
+        return
     }
 
     Column(
@@ -360,16 +384,27 @@ private fun ChannelScreen(
                             peer = pcName,
                             onClick = {
                                 val fp = item.filePath
-                                if (item.isFile) {
-                                    if (fp != null) openFile(ctx, File(fp))
-                                    else toast(ctx, "这个文件已经在「$pcName」上")
+                                if (item.imagePath != null) {
+                                    // 图片：直接进预览页（可缩放），不再弹详情框
+                                    preview = item
+                                } else if (item.isFile) {
+                                    if (fp != null && isImageFile(fp)) {
+                                        preview = item
+                                    } else if (fp != null) {
+                                        openFile(ctx, File(fp))
+                                    } else {
+                                        toast(ctx, "这个文件已经在「$pcName」上")
+                                    }
                                 } else {
                                     selected = item
                                 }
                             },
-                            onShare = if (item.isFile && item.filePath != null) {
-                                { shareFile(ctx, File(item.filePath)) }
-                            } else null
+                            onShare = when {
+                                item.imagePath != null -> ({ shareFile(ctx, File(item.imagePath)) })
+                                item.isFile && item.filePath != null ->
+                                    ({ shareFile(ctx, File(item.filePath)) })
+                                else -> null
+                            }
                         )
                     }
                     item {
@@ -445,23 +480,6 @@ private fun ChannelScreen(
             },
             text = {
                 Column {
-                    item.imagePath?.let { path ->
-                        var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
-                        LaunchedEffect(path) {
-                            bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }
-                        }
-                        bmp?.let { b ->
-                            Image(
-                                b.asImageBitmap(),
-                                contentDescription = null,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 300.dp),
-                                contentScale = ContentScale.Fit
-                            )
-                            Spacer(Modifier.height(8.dp))
-                        }
-                    }
                     Text(item.text, color = Palette.ink, fontSize = 14.sp, lineHeight = 22.sp)
                     Spacer(Modifier.height(10.dp))
                     Text(
@@ -637,6 +655,183 @@ private fun PathChip(link: String) {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+/**
+ * 图片预览页（整页，不是弹窗）：双指缩放、双击在 1x / 2.5x 之间切换，放大后可拖动。
+ * 底部保留「分享」「发回电脑」「移除」——原先弹窗里能干的事一件都没少。
+ */
+@Composable
+private fun ImagePreviewPage(
+    item: ClipItem,
+    peer: String,
+    onClose: () -> Unit,
+    onSent: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val path = item.imagePath ?: item.filePath
+    val file = path?.let { File(it) }
+    val name = file?.name ?: item.text.ifBlank { "图片" }
+    var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(path) { mutableStateOf(false) }
+    var scale by remember(path) { mutableStateOf(1f) }
+    var offset by remember(path) { mutableStateOf(Offset.Zero) }
+
+    // 系统返回键回时间线
+    BackHandler(onBack = onClose)
+
+    LaunchedEffect(path) {
+        val p = path ?: return@LaunchedEffect
+        // 手机拍的照片动辄 4000px，按长边先降一次采样，别为了看大图把内存打爆
+        val got = withContext(Dispatchers.IO) { decodeScaled(p, 2400) }
+        bmp = got
+        failed = got == null
+    }
+
+    Column(Modifier.fillMaxSize().background(Palette.void).statusBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 4.dp, end = 14.dp, top = 6.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(40.dp).clickable { onClose() },
+                contentAlignment = Alignment.Center
+            ) {
+                Text("‹", color = Palette.ink, fontSize = 26.sp)
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    name,
+                    color = Palette.ink,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    when {
+                        item.imagePath != null -> "${item.imageW}×${item.imageH} 像素 · 来自 $peer"
+                        item.isFile -> "文件 · " + humanSize(item.fileSize) + " · 来自 $peer"
+                        else -> peer
+                    },
+                    color = Palette.faint,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Box(
+            Modifier.weight(1f).fillMaxWidth().clipToBounds(),
+            contentAlignment = Alignment.Center
+        ) {
+            val b = bmp
+            if (b != null) {
+                Image(
+                    b.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 缩放/位移只作用在绘制层，不参与测量，所以放大不会把布局撑歪
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        }
+                        .pointerInput(path) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val next = (scale * zoom).coerceIn(1f, 5f)
+                                scale = next
+                                // 回到原始大小就顺手把位移归零，免得图停在屏幕外
+                                offset = if (next <= 1f) Offset.Zero else offset + pan
+                            }
+                        }
+                        .pointerInput(path) {
+                            detectTapGestures(onDoubleTap = {
+                                if (scale > 1f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    scale = 2.5f
+                                }
+                            })
+                        }
+                )
+            } else {
+                Text(
+                    if (failed) "这张图打不开" else "读取中…",
+                    color = Palette.faint,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        Text(
+            "双指缩放 · 双击放大 · 拖动查看",
+            color = Palette.faint,
+            fontSize = 9.sp,
+            letterSpacing = 0.8.sp,
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlineAction("分享", Palette.teal, Modifier.weight(1f)) {
+                file?.let { shareFile(ctx, it) }
+            }
+            OutlineAction("发回电脑", Palette.amber, Modifier.weight(1f)) {
+                Thread {
+                    val ok = when {
+                        item.imagePath != null -> runCatching { File(item.imagePath).readBytes() }
+                            .getOrNull()
+                            ?.let { png -> runCatching { Native.nativeSendImage(png) }.getOrDefault(false) }
+                            ?: false
+                        file != null -> runCatching { Native.nativeSendFile(file.absolutePath) }
+                            .getOrDefault(false)
+                        else -> false
+                    }
+                    if (ok) {
+                        if (item.imagePath != null) {
+                            BridgeState.pushImage(item.imagePath, item.imageW, item.imageH, outgoing = true)
+                        } else if (file != null) {
+                            BridgeState.pushFile(file.name, item.fileSize, file.absolutePath, outgoing = true)
+                        }
+                    }
+                    Handler(Looper.getMainLooper()).post {
+                        toast(ctx, if (ok) "已发回电脑" else "发送失败：未连接")
+                        if (ok) onSent()
+                    }
+                }.start()
+            }
+            OutlineAction("移除", Palette.dim, Modifier.weight(1f)) { onRemove() }
+        }
+    }
+}
+
+/// 后缀像不像图片：这类文件点了就进预览页，不甩给系统看图器。
+private fun isImageFile(path: String): Boolean = when (File(path).extension.lowercase()) {
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "jfif", "heic", "avif" -> true
+    else -> false
+}
+
+/// 按长边降采样解码，`inSampleSize` 只能取 2 的幂，够用就行。
+private fun decodeScaled(path: String, maxSide: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) return null
+    var sample = 1
+    while (maxOf(w / sample, h / sample) > maxSide) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull()
+}
+
 @Composable
 private fun TimelineRow(
     item: ClipItem,
@@ -689,7 +884,7 @@ private fun TimelineRow(
                     item.imagePath?.let { path ->
                         var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
                         LaunchedEffect(path) {
-                            bmp = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path) }
+                            bmp = withContext(Dispatchers.IO) { decodeScaled(path, 900) }
                         }
                         bmp?.let { b ->
                             Image(
