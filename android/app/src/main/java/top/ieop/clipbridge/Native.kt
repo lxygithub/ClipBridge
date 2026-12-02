@@ -82,4 +82,10 @@ interface BridgeListener {
 
     /** 手机发出去的文件，电脑回报校验结果。 */
     fun onFileSent(name: String, ok: Boolean) {}
+
+    /**
+     * 电脑自报名字（HELLO）。id 和名字来自同一条 HELLO，配对表按它落库，
+     * 不会出现「甲的名字记到乙头上」。
+     */
+    fun onPeerName(id: String, name: String) {}
 }

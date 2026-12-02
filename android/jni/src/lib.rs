@@ -125,6 +125,24 @@ impl Session {
         );
     }
 
+    /// 电脑自报名字：id 和名字出自同一条 HELLO，Kotlin 侧不会把名字记到另一台电脑头上。
+    fn notify_peer_name(&self, id: &str, name: &str) {
+        if !self.current() || id.is_empty() || name.is_empty() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let Ok(i) = env.new_string(id) else { return };
+        let Ok(n) = env.new_string(name) else { return };
+        let _ = env.call_method(
+            self.cb.as_obj(),
+            "onPeerName",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(i)), JValue::Object(&JObject::from(n))],
+        );
+    }
+
     fn notify_text(&self, seq: u64, text: &str) {
         if !self.current() {
             return;
@@ -296,8 +314,11 @@ impl Session {
 
     /// 地址缓存按电脑分开存：多台电脑的 IP/relay 不能混在一起，否则会互相当成失效地址。
     fn addrs_path(&self) -> PathBuf {
-        let peer = self.peer_now();
-        let tag = &peer[..peer.len().min(8)];
+        self.addrs_path_for(&self.peer_now())
+    }
+
+    fn addrs_path_for(&self, id: &str) -> PathBuf {
+        let tag = &id[..id.len().min(8)];
         self.dir.join(format!("peer_addrs_{tag}.json"))
     }
 
@@ -317,7 +338,11 @@ impl Session {
 
     /// 上次连成功时的对端地址缓存（`files/peer_addrs.json`）。
     fn cached_addrs(&self) -> Vec<String> {
-        let raw = std::fs::read_to_string(self.addrs_path()).unwrap_or_default();
+        self.cached_addrs_for(&self.peer_now())
+    }
+
+    fn cached_addrs_for(&self, id: &str) -> Vec<String> {
+        let raw = std::fs::read_to_string(self.addrs_path_for(id)).unwrap_or_default();
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return Vec::new();
         };
@@ -615,7 +640,10 @@ async fn pump_conn(sess: Arc<Session>, conn: Connection) {
                     let body = String::from_utf8_lossy(&payload).to_string();
                     let name = body.split('|').nth(2).unwrap_or("").trim().to_string();
                     if !name.is_empty() {
-                        *PEER_NAME.lock().unwrap() = name;
+                        *PEER_NAME.lock().unwrap() = name.clone();
+                        // 只有当前连接的对端 id 才配这个名字（切机/重建时老连接的回调已经被 gen 挡住）
+                        let id = sess.peer_now();
+                        sess.notify_peer_name(&id, &name);
                     }
                     let _ = send.finish();
                 }
@@ -1525,8 +1553,12 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSelectPeer(
     }
 }
 
-/// `Native.peerOnline(id)`：这台电脑现在是否可达（relay/发现里有没有它的地址）。
-/// 纯展示用，3 秒拿不到就当离线，别让列表卡住。
+/// `Native.peerOnline(id)`：这台电脑现在能不能连上。
+///
+/// 别用 `remote_info` 判断：它只反映「本机解析到的候选地址」，而实际连接常常是靠
+/// `peer_addrs_<id>.json` 里的缓存直连（电脑在同一个局域网/中继地址固定），
+/// 缓存命中时 remote_info 永远是空的 —— 于是「能切过去、却显示离线」。
+/// 这里直接拿缓存地址真拨一次，连上就关掉，2.5 秒超时。
 #[no_mangle]
 pub extern "system" fn Java_top_ieop_clipbridge_Native_nativePeerOnline(
     mut env: JNIEnv,
@@ -1534,34 +1566,33 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativePeerOnline(
     id: JString,
 ) -> jboolean {
     let id_s = jstring_to_string(&mut env, &id);
-    let Ok(peer_id) = id_s.trim().parse::<iroh::EndpointId>() else {
+    let id_s = id_s.trim().to_string();
+    let Some(sess) = slot().lock().unwrap().clone() else {
         return JNI_FALSE;
     };
-    let ep = match slot().lock().unwrap().as_ref() {
-        Some(s) => s.ep.clone(),
-        None => return JNI_FALSE,
-    };
     // 已经连上的那台直接算在线，省一次探测
-    if let Some(s) = slot().lock().unwrap().as_ref() {
-        if s.peer_now() == id_s.trim() {
-            if let Some(c) = s.conn.lock().unwrap().as_ref() {
-                if c.close_reason().is_none() {
-                    return JNI_TRUE;
-                }
+    if sess.peer_now() == id_s {
+        if let Some(c) = sess.conn.lock().unwrap().as_ref() {
+            if c.close_reason().is_none() {
+                return JNI_TRUE;
             }
         }
     }
-    let found = rt().block_on(async move {
-        match tokio::time::timeout(Duration::from_secs(3), ep.remote_info(peer_id)).await {
-            Ok(Some(info)) => info.addrs().next().is_some(),
+    let Ok(addr) = net::parse_peer_extra(&id_s, &sess.relay, &sess.cached_addrs_for(&id_s)) else {
+        return JNI_FALSE;
+    };
+    let ep = sess.ep.clone();
+    let ok = rt().block_on(async move {
+        match tokio::time::timeout(Duration::from_millis(2500), ep.connect(addr, ALPN)).await {
+            Ok(Ok(conn)) => {
+                // 探活不是真连接：立刻收掉，PC 侧只会看到一条 accepted/closed
+                conn.close(0u32.into(), b"online-probe");
+                true
+            }
             _ => false,
         }
     });
-    if found {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
 /// `Native.peerName()`：电脑的显示名（来自电脑的 HELLO），没连过就是空串。

@@ -242,8 +242,6 @@ private fun ChannelScreen(
                 BridgeState.link.value = runCatching { Native.nativePathStatus() }.getOrDefault("")
                 val name = runCatching { Native.nativePeerName() }.getOrDefault("")
                 BridgeState.peerName.value = name
-                // 连上以后把电脑名字记进配对表，设置页里就是「我的主机」而不是一串 hex
-                if (name.isNotBlank() && peerId.isNotBlank()) prefs.rememberPeer(peerId, name)
                 // 状态是「已连接」，但 Rust 侧很久没确认过链路活着（或多进程已经换了会话）：
                 // 这就是「手机显示连着、电脑端早就没了」的那种假连接，直接翻成未连接。
                 val idle = runCatching { Native.nativeIdleMs() }.getOrDefault(-1L)
@@ -785,6 +783,8 @@ private fun PeerListScreen(
     var pinned by remember { mutableStateOf(prefs.pinnedPeer) }
     var status by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var probing by remember { mutableStateOf(true) }
+    // 每台最后一次探测的结果 + 时间：在线的不必每 5 秒真拨一次（PC 侧会多出一进一出）
+    val lastProbe = remember { HashMap<String, Pair<Long, Boolean>>() }
     var newId by remember { mutableStateOf("") }
     var newName by remember { mutableStateOf("") }
     val ids = list.map { it.id }
@@ -792,21 +792,40 @@ private fun PeerListScreen(
     // 系统返回键也回通道页，不然只能点左上角
     BackHandler(onBack = onBack)
 
-    // 在线状态只能在 IO 线程问（JNI 最多阻塞 3s），几台并行探，别串着等
+    // 在线状态只能在 IO 线程问（JNI 会真拨一次，最多 2.5s），几台并行探，别串着等
     LaunchedEffect(ids) {
         while (true) {
             probing = true
+            val now = System.currentTimeMillis()
+            // 当前目标这台不探：它连没连上本来就由 state 直接反映，
+            // 再去拨一次反而会和 supervisor 自己的连接抢（PC 侧只留最新一条）
+            val cur = connectedId
+            val todo = ids.filter { id ->
+                if (id == cur) return@filter false
+                val last = lastProbe[id]
+                last == null || !last.second || now - last.first > 15_000
+            }
             val got = withContext(Dispatchers.IO) {
                 coroutineScope {
-                    ids.map { id ->
+                    todo.map { id ->
                         async { id to runCatching { Native.nativePeerOnline(id) }.getOrDefault(false) }
                     }.awaitAll().toMap()
+                }
+            }
+            val merged = HashMap<String, Boolean>()
+            ids.forEach { id ->
+                val fresh = got[id]
+                if (fresh != null) {
+                    lastProbe[id] = now to fresh
+                    merged[id] = fresh
+                } else {
+                    lastProbe[id]?.let { merged[id] = it.second }
                 }
             }
             connectedId = withContext(Dispatchers.IO) {
                 runCatching { Native.nativePeerId() }.getOrDefault("")
             }
-            status = got
+            status = merged
             probing = false
             delay(5000)
         }
@@ -859,11 +878,14 @@ private fun PeerListScreen(
                 Spacer(Modifier.height(8.dp))
             }
 
+            // 两台电脑可能因为系统镜像/复制主机名而重名（COMPUTERNAME 相同）：
+            // 名字撞车时把短 id 缀在名字后面，列表里才分得清谁是谁
+            val dupNames = list.groupingBy { it.label }.eachCount().filterValues { it > 1 }.keys
             items(list, key = { it.id }) { p ->
                 val st = stateOf(p.id)
                 val isPinned = p.id == pinned
                 PeerRow(
-                    title = p.label,
+                    title = if (p.label in dupNames) "${p.label} · ${p.id.take(8)}" else p.label,
                     subtitle = p.id.take(8) + "…",
                     dot = peerStateColor(st),
                     labelColor = if (st == PeerState.Probing) Palette.amber else Palette.dim,
