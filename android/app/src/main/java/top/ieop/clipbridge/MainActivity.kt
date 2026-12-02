@@ -832,6 +832,7 @@ private fun decodeScaled(path: String, maxSide: Int): Bitmap? {
     return runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull()
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TimelineRow(
     item: ClipItem,
