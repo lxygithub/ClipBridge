@@ -37,6 +37,9 @@ jobs:
         with:
           shared-key: windows-release
       - name: cargo build
+        # 构建戳进二进制：窗口/日志里能看到，就不用猜「我跑的是不是最新那版」
+        env:
+          CLIPBRIDGE_BUILD: ${{ needs.stamp.outputs.ts }}-${{ needs.stamp.outputs.sha7 }}
         run: cargo build --release -p clipbridge
       - name: collect
         shell: pwsh

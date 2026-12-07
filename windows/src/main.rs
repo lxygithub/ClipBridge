@@ -394,9 +394,10 @@ fn serve(dir: PathBuf, secret: iroh::SecretKey, headless: bool, opts: net::NetOp
     // 日志第一行带 pid：同时开过好几个实例时，一眼能看出这条日志是哪个进程写的。
     // 放在单实例检查之前，故意让「第二个实例被挡住」也留痕。
     println!(
-        "[boot] pid={} version={} headless={}",
+        "[boot] pid={} version={} build={} headless={}",
         std::process::id(),
         env!("CARGO_PKG_VERSION"),
+        ui::BUILD_STAMP,
         headless
     );
 

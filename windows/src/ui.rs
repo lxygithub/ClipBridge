@@ -55,6 +55,13 @@ const CMD_AUTOSTART: usize = 2003;
 const CMD_QUIT: usize = 2004;
 
 const CLASS_NAME: &str = "ClipBridgeWnd";
+
+/// 构建戳：CI 会注入 `20261202-1733-<sha7>`，本地 `cargo build` 就只有 "dev"。
+/// 用途只有一个——一眼看出手头这个 exe 是不是最新构建，省得「改了却不生效」白查半天。
+pub const BUILD_STAMP: &str = match option_env!("CLIPBRIDGE_BUILD") {
+    Some(s) => s,
+    None => "dev",
+};
 const TRAY_UID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
 
@@ -1863,7 +1870,8 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         DT_SINGLELINE,
     );
     let count_label = if log_page {
-        format!("共 {count} 条文本")
+        // 日志页顺手报构建戳：排查「改了没生效」时第一眼就能确认手上跑的是哪一版
+        format!("共 {count} 条文本 · 构建 {BUILD_STAMP}")
     } else {
         format!("共 {count} 条")
     };
