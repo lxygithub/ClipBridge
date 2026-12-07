@@ -1,0 +1,3 @@
+// App icon resource: taskbar button, Alt+Tab and Explorer all read it.
+// Without it the exe can only show the generic system icon.
+1 ICON "clipbridge.ico"

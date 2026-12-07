@@ -896,7 +896,7 @@ pub fn run(app: Arc<App>) -> Result<()> {
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let class = wide(CLASS_NAME);
-        let icon = make_icon(32);
+        let icon = app_icon(32);
 
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
@@ -906,7 +906,7 @@ pub fn run(app: Arc<App>) -> Result<()> {
         wc.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         wc.hbrBackground = bg_brush() as _;
         wc.hIcon = icon;
-        wc.hIconSm = make_icon(16);
+        wc.hIconSm = app_icon(16);
         wc.lpszClassName = class.as_ptr();
         RegisterClassExW(&wc);
 
@@ -955,7 +955,7 @@ pub fn run(app: Arc<App>) -> Result<()> {
         }
         app.hist_hwnd.store(hist as isize, Ordering::Relaxed);
         SendMessageW(hist, WM_SETICON, 1, icon as LPARAM);
-        SendMessageW(hist, WM_SETICON, 0, make_icon(16) as LPARAM);
+        SendMessageW(hist, WM_SETICON, 0, app_icon(16) as LPARAM);
 
         darken(hist);
         layout(hist);
@@ -3093,6 +3093,28 @@ pub fn write_clipboard(text: &str) -> bool {
         let ok = SetClipboardData(CF_UNICODETEXT as u32, h) != ptr::null_mut();
         CloseClipboard();
         ok
+    }
+}
+
+/// 图标资源 id，见 `windows/clipbridge.rc`：多尺寸 ico，16/32/48/256 都有，
+/// 比运行时现画的单尺寸位图清晰（任务栏 16px、Alt+Tab 32px 各取所需）。
+const APP_ICON_ID: usize = 1;
+
+/// 优先取 exe 里嵌的图标资源；万一没编进去（比如本机没有 rc.exe），退回自绘。
+unsafe fn app_icon(size: i32) -> HICON {
+    let hinst = GetModuleHandleW(ptr::null());
+    let h = LoadImageW(
+        hinst,
+        APP_ICON_ID as *const u16,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR,
+    );
+    if h.is_null() {
+        make_icon(size)
+    } else {
+        h as HICON
     }
 }
 

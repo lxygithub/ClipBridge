@@ -14,6 +14,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=CLIPBRIDGE_BUILD");
 
+    embed_icon();
+
     if let Ok(v) = std::env::var("CLIPBRIDGE_BUILD") {
         let v = v.trim();
         if !v.is_empty() {
@@ -94,4 +96,90 @@ fn worktree_dirty() -> bool {
         .output()
         .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false)
+}
+
+/// 把 clipbridge.ico 编进 exe 资源段。
+///
+/// 之前图标只在运行时用 `CreateIconIndirect` 画给窗口，exe 文件本身没有任何图标资源，
+/// 于是任务栏/资源管理器/固定到任务栏的快捷方式都只能显示系统默认图标。
+/// MSVC 用 Windows SDK 的 rc.exe，gnu 用 mingw 的 windres；都没有就跳过（不影响编译）。
+fn embed_icon() {
+    println!("cargo:rerun-if-changed=clipbridge.rc");
+    println!("cargo:rerun-if-changed=clipbridge.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let out_dir = std::env::var("OUT_DIR").unwrap_or_default();
+    let target = std::env::var("TARGET").unwrap_or_default();
+
+    if target.ends_with("windows-gnu") {
+        let obj = format!("{out_dir}/clipbridge_res.o");
+        // 交叉编译时按 target 前缀找，本机 mingw 环境下直接叫 windres
+        for tool in ["x86_64-w64-mingw32-windres", "windres"] {
+            let ok = Command::new(tool)
+                .args(["clipbridge.rc", "-O", "coff", "-o", &obj])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if ok {
+                println!("cargo:rustc-link-arg={obj}");
+                return;
+            }
+            if which(tool).is_some() {
+                println!("cargo:warning=windres 存在但编译资源失败，exe 将没有图标");
+                return;
+            }
+        }
+        println!("cargo:warning=找不到 windres，exe 将没有图标资源");
+        return;
+    }
+
+    // MSVC：rc.exe 一般不在 PATH 上，退到 Windows Kits 里找最新的那一个
+    let Some(rc) = find_rc() else {
+        println!("cargo:warning=找不到 rc.exe，exe 将没有图标资源");
+        return;
+    };
+    let res = format!("{out_dir}\\clipbridge.res");
+    let ok = Command::new(rc)
+        .args(["/nologo", "/fo", &res, "clipbridge.rc"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+    if ok {
+        println!("cargo:rustc-link-arg={res}");
+    } else {
+        println!("cargo:warning=rc.exe 编译资源失败，exe 将没有图标资源");
+    }
+}
+
+fn which(tool: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|d| d.join(format!("{tool}.exe")).exists().then(|| d.join(format!("{tool}.exe")))
+            .or_else(|| d.join(tool).exists().then(|| d.join(tool))))
+        .flatten()
+        .next()
+}
+
+fn find_rc() -> Option<std::path::PathBuf> {
+    if let Some(p) = which("rc") {
+        return Some(p);
+    }
+    let kits = std::env::var_os("ProgramFiles(x86)")
+        .map(std::path::PathBuf::from)?
+        .join("Windows Kits")
+        .join("10")
+        .join("bin");
+    let mut versions: Vec<_> = std::fs::read_dir(kits).ok()?.flatten().collect();
+    versions.sort_by_key(|e| e.file_name());
+    versions.reverse();
+    for v in versions {
+        let p = v.path().join("x64").join("rc.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
 }
