@@ -1268,21 +1268,22 @@ async fn push_file(
     let Some((ty, payload)) = reply else {
         anyhow::bail!("peer closed before accepting");
     };
-    let mut start_at = 0u64;
-    match ty {
+    // 续传起点只能从 ACCEPT 里来：另两个分支都会直接 bail，所以在这里定值
+    let start_at = match ty {
         protocol::MSG_FILE_ACCEPT => {
             let accept: transfer::Accept = serde_json::from_slice(&payload)?;
-            start_at = accept.offset.min(size);
+            let offset = accept.offset.min(size);
             println!(
                 "✓ 对方已接受（{}，{} bytes，从 {} 续传）",
-                offer.name, offer.size, start_at
+                offer.name, offer.size, offset
             );
+            offset
         }
         protocol::MSG_FILE_REJECT => {
             anyhow::bail!("peer rejected: {}", String::from_utf8_lossy(&payload));
         }
         other => anyhow::bail!("unexpected reply {other:#04x}"),
-    }
+    };
 
     // 2) 数据面；控制位登记到 outgoing，供对端 FILE_CANCEL 踩刹车
     //    等 COMPLETE 的槽位必须赶在发数据之前挂上：对端可能在我们发完最后一块、

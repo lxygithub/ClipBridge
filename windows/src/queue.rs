@@ -128,28 +128,8 @@ impl Store {
         Ok(items)
     }
 
-    /// 删除单条（历史管理页用）。
-    pub fn remove(&self, seq: u64) -> Result<()> {
-        fs::remove_file(self.root.join("items").join(format!("{seq:012}.txt"))
-        )
-        .context("remove item")?;
-        Ok(())
-    }
-
     /// 某条文本在磁盘上的文件路径。删条目时要把它整个挪进回收站，而不是抹掉。
     pub fn item_path(&self, seq: u64) -> std::path::PathBuf {
         self.root.join("items").join(format!("{seq:012}.txt"))
-    }
-
-    /// 清空全部条目（保留 seq 水位线，避免 seq 回退）。
-    pub fn clear(&self) -> Result<()> {
-        let items = self.root.join("items");
-        for entry in fs::read_dir(&items).context("read items dir")? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-                let _ = fs::remove_file(path);
-            }
-        }
-        Ok(())
     }
 }

@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -228,7 +228,6 @@ pub struct App {
     /// 列表缩略图缓存：路径 → (mtime, 位图)
     thumbs: Mutex<std::collections::HashMap<PathBuf, (u64, clipimg::Thumb)>>,
     sender: Mutex<Option<UnboundedSender<Outgoing>>>,
-    pub paused: AtomicBool,
     msg_hwnd: AtomicIsize,
     hist_hwnd: AtomicIsize,
     /// 0 = 条目页，1 = 日志页（同一个窗口里翻页，不再单开窗口）
@@ -299,7 +298,6 @@ impl App {
             images: dir.join("images"),
             thumbs: Mutex::new(std::collections::HashMap::new()),
             sender: Mutex::new(None),
-            paused: AtomicBool::new(false),
             msg_hwnd: AtomicIsize::new(0),
             hist_hwnd: AtomicIsize::new(0),
             page: AtomicIsize::new(0),
