@@ -1679,6 +1679,22 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
 
+    // 构建戳贴在副标题同一行的右端：手机上出问题、或者怀疑「改了没生效」时，
+    // 第一眼就能看出 PC 上跑的是哪一次构建（CI 是 ts-sha7，本地是 编译时刻-sha7）
+    text_in(
+        hdc,
+        &format!("构建 {BUILD_STAMP}"),
+        RECT {
+            left: (w - 320 - 240).max(18),
+            top: 44,
+            right: w - 320,
+            bottom: 72,
+        },
+        small_font(),
+        C_FAINT,
+        DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS,
+    );
+
     // 本机 ID：手机端配对要粘这一串，所以给个能看能复制的入口（点一下整串进剪贴板）
     let id_rc = id_chip_rect(w);
     let id = app.self_id();
@@ -2890,9 +2906,6 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
             InvalidateRect(hwnd, ptr::null(), 0);
             return;
         }
-        Some(Action::CopyImage(p)) => {
-            copy_image_to_clip(app, &p);
-        }
         Some(Action::OpenDir(p)) => open_in_explorer(hwnd, &p),
         Some(Action::OpenFile(p)) => {
             ShellExecuteW(
@@ -2914,7 +2927,6 @@ enum Action {
     Detail(String),
     /// 图片（含图片类型的文件）：弹出预览面板，复制放面板里
     Preview(PathBuf),
-    CopyImage(PathBuf),
     OpenDir(PathBuf),
     OpenFile(PathBuf),
 }
@@ -3095,7 +3107,7 @@ unsafe fn make_icon(size: i32) -> HICON {
     let color = CreateCompatibleBitmap(screen, size, size);
     let old = SelectObject(hdc, color as _);
 
-    let mut rc = RECT {
+    let rc = RECT {
         left: 0,
         top: 0,
         right: size,
