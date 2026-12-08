@@ -12,7 +12,8 @@ use std::net::Ipv4Addr;
 
 use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST,
     IP_ADAPTER_ADDRESSES_LH, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -71,7 +72,12 @@ pub fn scan() -> Scan {
             buf.resize(size as usize, 0);
             let rc = GetAdaptersAddresses(
                 AF_INET as u32,
-                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                // 必须显式要网关：不加这个 flag，FirstGatewayAddress 恒为 null，
+                // 一块卡都标不上「默认出口」，v4 侧就彻底没有默认路由了
+                GAA_FLAG_INCLUDE_GATEWAYS
+                    | GAA_FLAG_SKIP_ANYCAST
+                    | GAA_FLAG_SKIP_MULTICAST
+                    | GAA_FLAG_SKIP_DNS_SERVER,
                 std::ptr::null(),
                 buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
                 &mut size,
@@ -157,6 +163,11 @@ pub fn scan() -> Scan {
 
     // 排序：先看有没有网关，再看是不是最典型的家用网段，最后 IP 小的在前（稳定输出）
     ifaces.sort_by_key(|i| (!i.gateway, rank(i.ip), u32::from(i.ip)));
+    // 一块带网关的都没有（个别精简驱动不给）也不能让 v4 没默认路由：
+    // 排最前的那块兜底当出口，否则发往公网的包无处可去
+    if !ifaces.is_empty() && !ifaces.iter().any(|i| i.gateway) {
+        ifaces[0].gateway = true;
+    }
     Scan { ifaces, skipped }
 }
 
