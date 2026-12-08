@@ -2220,7 +2220,8 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
 
     // 浮动提示：复制成功之类，1.2 秒自动消失
     if let Some(text) = app.hint.lock().unwrap().clone() {
-        let tw = 200;
+        // 药丸宽度跟着文字走，长路径也别撑破
+        let tw = (text_natural_w(hdc, &text, small_font()) + 40).clamp(120, w - 80);
         let pill = RECT {
             left: (w - tw) / 2,
             top: h - 52,
