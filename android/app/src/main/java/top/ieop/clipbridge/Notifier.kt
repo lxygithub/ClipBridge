@@ -115,7 +115,7 @@ object Notifier {
         )
         val b = Notification.Builder(ctx, CH_FILE)
             .setSmallIcon(R.drawable.ic_shortcut_file)
-            .setContentTitle("文件已存到「下载」 · $name")
+            .setContentTitle("文件已存到「下载/ClipBridge」 · $name")
             .setContentText(human(size) + " · 点开可查看或分享")
             .setContentIntent(open)
             .setAutoCancel(true)

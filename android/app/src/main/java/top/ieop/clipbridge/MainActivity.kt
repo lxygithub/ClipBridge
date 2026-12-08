@@ -974,7 +974,7 @@ private fun TimelineRow(
                         when {
                             item.isFile && item.filePath != null ->
                                 "文件 · " + humanSize(item.fileSize) +
-                                    if (item.outgoing) " · 已在电脑上" else " · 已存到下载"
+                                    if (item.outgoing) " · 已在电脑上" else " · 已存到 下载/ClipBridge"
                             item.isFile -> "文件 · 已在电脑上"
                             item.imagePath != null -> "图片 · ${item.imageW}×${item.imageH}"
                             item.seq > 0 -> "#${item.seq} · ${item.text.length} 字"
@@ -1567,7 +1567,7 @@ private fun shareFile(ctx: Context, ref: String, name: String = "") {
 private fun friendlyPath(ref: String, name: String): String {
     val shown = name.ifBlank { runCatching { Uri.parse(ref).lastPathSegment }.getOrNull().orEmpty() }
     return if (ref.startsWith("content://")) {
-        "内部存储/Download/" + shown.ifBlank { "…" }
+        "内部存储/Download/" + Downloads.SUBDIR + "/" + shown.ifBlank { "…" }
     } else {
         ref
     }
@@ -1615,22 +1615,28 @@ private fun openLocation(ctx: Context, ref: String, name: String = "") {
         showPathDialog(ctx, "文件在 app 私有目录里", ref, name)
         return
     }
-    val toDownload = runCatching {
-        ctx.startActivity(
-            Intent(Intent.ACTION_VIEW).apply {
-                // DocumentsUI 的目录 URI：primary 存储的 Download 目录
-                setDataAndType(
-                    Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload"),
-                    "vnd.android.document/directory"
-                )
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        )
-        true
-    }.getOrDefault(false)
-    if (toDownload) {
-        if (name.isNotBlank()) toast(ctx, "已打开「下载」，找 $name")
-        return
+    // 先定位到「下载/ClipBridge」，老 ROM 或目录还没建出来时退回「下载」根
+    val folders = listOf(
+        "primary%3ADownload%2F" + Downloads.SUBDIR,
+        "primary%3ADownload"
+    )
+    for (folder in folders) {
+        val opened = runCatching {
+            ctx.startActivity(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(
+                        Uri.parse("content://com.android.externalstorage.documents/document/$folder"),
+                        "vnd.android.document/directory"
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+            true
+        }.getOrDefault(false)
+        if (opened) {
+            if (name.isNotBlank()) toast(ctx, "已打开「下载/ClipBridge」，找 $name")
+            return
+        }
     }
     // 有些 ROM 的文件管理不认上面那个 URI，退回「系统文件」入口
     val filesApp = runCatching {

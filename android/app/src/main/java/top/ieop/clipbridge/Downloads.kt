@@ -9,7 +9,8 @@ import android.provider.MediaStore
 import java.io.File
 
 /**
- * 电脑发来的文件落到系统「下载」目录，而不是只躺在 app 私有目录里。
+ * 电脑发来的文件落到系统「下载/ClipBridge」目录，而不是只躺在 app 私有目录里，
+ * 也不再和别的东西一起堆在「下载」根目录（一眼能找到，删起来也不会误伤别的文件）。
  *
  * - Android 10+：走 MediaStore.Downloads（`IS_PENDING` 边写边发），不需要任何存储权限；
  * - Android 9 及以下：直接写公共 Download 目录（需要 WRITE_EXTERNAL_STORAGE，见 Manifest）。
@@ -18,6 +19,9 @@ import java.io.File
  * 返回的 `ref` 供后续打开/分享用：10+ 是 content URI，9 及以下是绝对路径。
  */
 object Downloads {
+    /** 收到的文件统一放「下载/ClipBridge」，不散在下载根目录 */
+    const val SUBDIR = "ClipBridge"
+
     data class Exported(val ref: String, val name: String)
 
     fun export(ctx: Context, src: File): Exported? {
@@ -35,7 +39,10 @@ object Downloads {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, mimeOfName(name))
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(
+                MediaStore.Downloads.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/" + SUBDIR
+            )
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }
@@ -58,7 +65,10 @@ object Downloads {
 
     @Suppress("DEPRECATION")
     private fun exportLegacy(src: File, name: String): Exported? {
-        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            SUBDIR
+        )
         if (!dir.exists() && !dir.mkdirs()) return null
         val dest = unique(dir, name)
         val ok = runCatching {
