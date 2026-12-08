@@ -38,6 +38,13 @@ object BridgeState {
     /** 链路：`direct|12` / `relay|312` / 空串，Rust 侧每 2 秒刷新一次 */
     val link = MutableStateFlow("")
 
+    /** 开着 VPN 时是否已把进程绑到物理网络（绕开 TUN）；电脑页右上角会标一下 */
+    val vpnBypass = MutableStateFlow(false)
+
+    fun setVpnBypass(v: Boolean) {
+        vpnBypass.value = v
+    }
+
     /** 电脑的显示名（来自电脑的 HELLO），列表里「发往 xxx / 来自 xxx」用它 */
     val peerName = MutableStateFlow("")
 

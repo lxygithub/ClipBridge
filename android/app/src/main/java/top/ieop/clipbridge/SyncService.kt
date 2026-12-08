@@ -65,6 +65,9 @@ class SyncService : Service(), BridgeListener {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                // 换网/VPN 开关都会走到这里：先按新网络重新决定要不要绕 VPN，
+                // 再决定是否自愈（绑定只对之后创建的 socket 生效，旧连接得重建才吃到）
+                runCatching { VpnBypass.apply(this@SyncService) }
                 if (BridgeState.state.value == "connected") return
                 Handler(Looper.getMainLooper()).postDelayed({
                     if (BridgeState.state.value != "connected") heal("network changed")
@@ -224,6 +227,9 @@ class SyncService : Service(), BridgeListener {
             // 新会话的「多久没连上」从这里重新算，别拿上一轮的连接时间去比
             lastConnectedAt = 0L
         }
+        // 建 endpoint 前先决定走不走 VPN：TUN 一旦接管默认路由，直连候选就变成隧道内网地址，
+        // 对端摸不到，结果就是「一开 VPN 永远中继」
+        runCatching { VpnBypass.apply(this) }
         val dir = filesDir.absolutePath
         // 逗号分隔的多台电脑：Rust 侧按顺序试，一台连不上自动换下一台
         val peer = prefs.connectionPeers().joinToString(",")

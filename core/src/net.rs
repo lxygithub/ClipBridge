@@ -67,6 +67,16 @@ pub struct NetOptions {
     pub port: u16,
     /// 只绑这一块网卡的地址；None = 0.0.0.0 绑全部接口
     pub bind_ip: Option<std::net::IpAddr>,
+    /// 物理网卡多卡绑定（v4）：每块网卡一条 `(地址, 前缀长度)`。
+    ///
+    /// 空 = 不启用。非空时会 `clear_ip_transports()` 后逐卡建 socket：同一子网内的目标
+    /// 走对应那块网卡的 socket，其余目标走 [Self::v4_default] 那块。
+    ///
+    /// 这是「绕开 VPN」的实现方式：VPN 的 TUN 接口不在列表里，系统默认路由（指向 TUN）
+    /// 对这组 socket 不生效，包只会从物理网卡出去。
+    pub v4_binds: Vec<(std::net::Ipv4Addr, u8)>,
+    /// v4 默认路由用哪个绑定地址（必须是 [Self::v4_binds] 里的一个）
+    pub v4_default: Option<std::net::Ipv4Addr>,
 }
 
 impl NetOptions {
@@ -108,7 +118,34 @@ pub async fn build_endpoint_opts(secret: SecretKey, opts: &NetOptions) -> Result
         // UPnP/PCAP/NAT-PMP 默认就开；显式写上是为了别让人以为它被关了
         .portmapper_config(iroh::endpoint::PortmapperConfig::default());
 
-    if opts.port != 0 || opts.bind_ip.is_some() {
+    if !opts.v4_binds.is_empty() {
+        // 多卡：每块物理网卡一条 transport（带自己的子网前缀），只有一块当默认路由。
+        // VPN 的 TUN 不在其中，于是「默认路由指向 VPN」这件事对这组 socket 不再成立。
+        builder = builder.clear_ip_transports();
+        for (ip, prefix) in &opts.v4_binds {
+            let is_default = opts.v4_default == Some(*ip);
+            builder = builder
+                .bind_addr_with_opts(
+                    std::net::SocketAddr::new(std::net::IpAddr::V4(*ip), opts.port),
+                    iroh::endpoint::BindOpts::default()
+                        .set_prefix_len(*prefix)
+                        .set_is_default_route(is_default)
+                        // 某块网卡在这期间没了也别让整个端点起不来
+                        .set_is_required(false),
+                )
+                .with_context(|| format!("bind {ip}/{prefix}"))?;
+        }
+        // v6 保持全绑：公网 v6 直连是手机出门在外的唯一快路径，不能因为绑了 v4 单卡就丢
+        builder = builder
+            .bind_addr_with_opts(
+                std::net::SocketAddr::new(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    opts.port,
+                ),
+                iroh::endpoint::BindOpts::default().set_is_required(false),
+            )
+            .context("bind [::]")?;
+    } else if opts.port != 0 || opts.bind_ip.is_some() {
         // 默认双栈：绑 `[::]` 才能同时开 v4/v6 两个 socket。
         // 以前写的是 `0.0.0.0`，iroh 只建一个 v4 socket，`net_report` 于是报
         // `udp_v6=false`、发布地址里一条 v6 都没有 —— 手机有公网 v6 也没法直连，

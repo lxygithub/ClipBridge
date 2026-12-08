@@ -1079,7 +1079,12 @@ private fun PeerListScreen(
             Spacer(Modifier.width(4.dp))
             Text("电脑", color = Palette.ink, fontSize = 15.sp)
             Spacer(Modifier.weight(1f))
-            Text("${list.size} 台 · 5 秒刷新", color = Palette.faint, fontSize = 9.sp)
+            val vpn by BridgeState.vpnBypass.collectAsState()
+            Text(
+                "${list.size} 台 · 5 秒刷新" + if (vpn) " · 已绕 VPN" else "",
+                color = Palette.faint,
+                fontSize = 9.sp
+            )
         }
         Spacer(Modifier.height(8.dp))
 

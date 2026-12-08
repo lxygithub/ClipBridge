@@ -8,6 +8,7 @@
 //!   clipbridge recv --peer --relay          调试用：作为对端接收广播
 
 mod clipimg;
+mod netif;
 mod queue;
 mod ui;
 
@@ -99,8 +100,8 @@ enum Cmd {
         /// 固定本地 UDP 端口（0 = 随机）。固定后才能在路由器上做端口映射，这是提高打洞成功率最有效的一招
         #[arg(long, default_value_t = clipbridge_core::net::DEFAULT_PORT)]
         port: u16,
-        /// 只绑这块网卡（IP 或 auto）。绑单卡可避免把 WireGuard/Tailscale/ZeroTier/WSL 的地址一起发布出去
-        #[arg(long, default_value = "")]
+        /// 绑哪块网卡：留空/auto = 自动挑物理网卡（绕开 VPN 的 TUN），all = 全绑，也可直接给 IP
+        #[arg(long, default_value = "auto")]
         bind_ip: String,
     },
     /// 向对端发送一段文本
@@ -215,22 +216,41 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 
 /// 把 CLI 的 relay/port/bind-ip 折成 [net::NetOptions]；`bind_ip=auto` 交给系统选默认出口网卡。
 fn net_opts(relay: String, port: u16, bind_ip: &str) -> Result<net::NetOptions> {
-    let bind_ip = match bind_ip.trim() {
-        "" => None,
-        "auto" | "AUTO" => {
-            let ip = net::detect_primary_ip().context(
-                "detect primary ip failed（无法连上公网就用具体 IP，别用 auto）",
-            )?;
-            println!("[bind] 自动选中的主网卡地址：{ip}");
-            Some(ip)
-        }
-        other => Some(other.parse().with_context(|| format!("invalid bind ip: {other}"))?),
-    };
-    Ok(net::NetOptions {
+    let mut opts = net::NetOptions {
         relay,
         port,
-        bind_ip,
-    })
+        bind_ip: None,
+        v4_binds: Vec::new(),
+        v4_default: None,
+    };
+    match bind_ip.trim() {
+        // 默认（也是 auto）：自己挑物理网卡，绕开 VPN 的 TUN
+        "" | "auto" | "AUTO" => {
+            let scan = netif::scan();
+            if scan.ifaces.is_empty() {
+                println!("[bind] 没找到物理网卡，退回双栈全绑（有 VPN 时可能只会走中继）");
+                return Ok(opts);
+            }
+            for i in &scan.ifaces {
+                println!(
+                    "[bind] 网卡 {}：{}/{}（{}）",
+                    i.name,
+                    i.ip,
+                    i.prefix,
+                    if i.gateway { "默认出口" } else { "仅同子网" }
+                );
+            }
+            if !scan.skipped.is_empty() {
+                println!("[bind] 已跳过：{}", scan.skipped.join("、"));
+            }
+            opts.v4_default = Some(scan.ifaces[0].ip);
+            opts.v4_binds = scan.ifaces.iter().map(|i| (i.ip, i.prefix)).collect();
+        }
+        // 明确要「全绑」：调试用，行为回到 0.0.0.0/[::]
+        "all" | "ALL" => {}
+        other => opts.bind_ip = Some(other.parse().with_context(|| format!("invalid bind ip: {other}"))?),
+    }
+    Ok(opts)
 }
 
 async fn info(secret: iroh::SecretKey, opts: &net::NetOptions, diag: bool) -> Result<()> {
