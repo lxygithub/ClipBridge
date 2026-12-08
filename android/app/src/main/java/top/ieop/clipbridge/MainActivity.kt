@@ -440,6 +440,11 @@ private fun ChannelScreen(
                                 item.isFile && item.filePath != null ->
                                     ({ shareFile(ctx, item.filePath, item.text) })
                                 else -> null
+                            },
+                            onLocation = when {
+                                item.isFile && item.filePath != null ->
+                                    ({ openLocation(ctx, item.filePath!!, item.text) })
+                                else -> null
                             }
                         )
                     }
@@ -889,7 +894,8 @@ private fun TimelineRow(
     item: ClipItem,
     peer: String,
     onClick: () -> Unit,
-    onShare: (() -> Unit)? = null
+    onShare: (() -> Unit)? = null,
+    onLocation: (() -> Unit)? = null
 ) {
     val ctx = LocalContext.current
     val accent = if (item.outgoing) Palette.amber else Palette.teal
@@ -933,7 +939,11 @@ private fun TimelineRow(
                     .height(IntrinsicSize.Min)
             ) {
                 Box(Modifier.width(2.dp).fillMaxHeight().background(accent))
-                Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
+                Row(
+                    Modifier.weight(1f).padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                Column(Modifier.weight(1f)) {
                     item.imagePath?.let { path ->
                         var bmp by remember(path) { mutableStateOf<Bitmap?>(null) }
                         LaunchedEffect(path) {
@@ -974,6 +984,21 @@ private fun TimelineRow(
                         fontSize = 8.sp,
                         letterSpacing = 0.8.sp
                     )
+                }
+                // 文件才有「位置」：收到的落「下载」，抽屉里能翻到
+                if (onLocation != null) {
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 8.dp)
+                            .height(30.dp)
+                            .border(1.dp, Palette.border, RoundedCornerShape(3.dp))
+                            .clickable { onLocation() }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("位置", color = Palette.dim, fontSize = 10.sp, letterSpacing = 0.6.sp)
+                    }
+                }
                 }
             }
         }
@@ -1347,7 +1372,7 @@ private fun FailedPage(onBack: () -> Unit) {
                                     }
                                 }, "failed-retry").start()
                             }
-                            OutlineAction("打开位置", Palette.dim, Modifier.weight(1f)) {
+                            OutlineAction("打开文件", Palette.dim, Modifier.weight(1f)) {
                                 if (r.kind == "text") {
                                     writeClipboard(ctx, r.text)
                                     toast(ctx, "文本已复制到剪贴板")
@@ -1536,6 +1561,47 @@ private fun shareFile(ctx: Context, ref: String, name: String = "") {
     runCatching {
         ctx.startActivity(chooserFor(ctx, uriOf(ctx, ref), name.ifBlank { File(ref).name }))
     }.onFailure { toast(ctx, "分享失败：${it.message}") }
+}
+
+/**
+ * 「打开文件位置」：安卓没有资源管理器，能做的就是把系统文件管理拉到「下载」目录。
+ * 收到的文件都导到公共下载（MediaStore），所以固定打开 primary:Download 这一层；
+ * 还在 app 私有目录里的（导出失败的兜底）文件管理根本看不到，直接说清楚。
+ */
+private fun openLocation(ctx: Context, ref: String, name: String = "") {
+    val public = ref.startsWith("content://") ||
+        ref.contains("/Download/") || ref.contains("/Downloads/")
+    if (!public) {
+        toast(ctx, "这个文件在 app 私有目录里，文件管理看不到")
+        return
+    }
+    val toDownload = runCatching {
+        ctx.startActivity(
+            Intent(Intent.ACTION_VIEW).apply {
+                // DocumentsUI 的目录 URI：primary 存储的 Download 目录
+                setDataAndType(
+                    Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload"),
+                    "vnd.android.document/directory"
+                )
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        true
+    }.getOrDefault(false)
+    if (toDownload) {
+        if (name.isNotBlank()) toast(ctx, "已打开「下载」，找 $name")
+        return
+    }
+    // 有些 ROM 的文件管理不认上面那个 URI，退回「系统文件」入口
+    val filesApp = runCatching {
+        ctx.startActivity(
+            Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_APP_FILES)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    }.getOrDefault(false)
+    if (!filesApp) toast(ctx, "这台手机没有能打开文件夹的应用")
 }
 
 private fun openFile(ctx: Context, ref: String, name: String = "") {
