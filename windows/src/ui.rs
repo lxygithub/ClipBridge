@@ -2970,6 +2970,27 @@ fn fail_buttons(panel: RECT) -> (RECT, RECT, RECT) {
     (retry, open, close)
 }
 
+/// 一段文本单行排列要多宽（用来按内容定面板宽度）。
+unsafe fn text_natural_w(hdc: HDC, s: &str, font: WPARAM) -> i32 {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let wide_text = wide(s);
+    let old = SelectObject(hdc, font as _);
+    DrawTextW(
+        hdc,
+        wide_text.as_ptr(),
+        -1,
+        &mut rc,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old);
+    rc.right - rc.left
+}
+
 /// 量一段按宽度折行的文本有多高（画之前先把面板算准）。
 unsafe fn text_h(hdc: HDC, s: &str, width: i32, font: WPARAM, flags: u32) -> i32 {
     let mut rc = RECT {
@@ -2989,10 +3010,25 @@ unsafe fn text_h(hdc: HDC, s: &str, width: i32, font: WPARAM, flags: u32) -> i32
 unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
     let Some(f) = app.fail_of(id) else { return };
     let pad = 16;
-    let pw = (w - 120).clamp(360, 620);
+    let meta = format!(
+        "{} · {} · 已尝试 {} 次{}",
+        human_size(f.size),
+        fmt_time(f.ts),
+        f.tries,
+        if f.peer.is_empty() {
+            String::new()
+        } else {
+            format!(" · 目标 {}", f.peer)
+        }
+    );
+    let reason = format!("原因：{}", f.reason);
+    // 宽度也按内容定：三行里最长的那个一行放下就行，太长的路径才折
+    let natural = text_natural_w(hdc, &f.path, small_font())
+        .max(text_natural_w(hdc, &meta, small_font()))
+        .max(text_natural_w(hdc, &reason, small_font()));
+    let pw = (natural + pad * 2 + 24).clamp(360, 620);
     let text_w = pw - pad * 2 - 24;
     let path_h = text_h(hdc, &f.path, text_w, small_font(), DT_WORDBREAK | DT_NOPREFIX).max(16);
-    let reason = format!("原因：{}", f.reason);
     let reason_h = text_h(hdc, &reason, text_w, small_font(), DT_WORDBREAK | DT_NOPREFIX);
     // 标题 12+22 / 间隔 10 / 正文 / 间隔 12 / 按钮 30 / 底 16
     let body_h = 12 + 14 + 4 + path_h + 10 + 16 + 8 + reason_h + 12;
@@ -3069,17 +3105,6 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
         DT_WORDBREAK | DT_NOPREFIX,
     );
 
-    let meta = format!(
-        "{} · {} · 已尝试 {} 次{}",
-        human_size(f.size),
-        fmt_time(f.ts),
-        f.tries,
-        if f.peer.is_empty() {
-            String::new()
-        } else {
-            format!(" · 目标 {}", f.peer)
-        }
-    );
     let meta_top = body.top + 30 + path_h + 10;
     text_in(
         hdc,
