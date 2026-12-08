@@ -258,6 +258,8 @@ pub struct App {
     origins: Origins,
     /// 失败详情面板：Some(id)
     fail: Mutex<Option<u64>>,
+    /// 失败面板上一帧的几何（内容自适应高度，点击命中要跟它一致）
+    fail_box: Mutex<Option<RECT>>,
     /// 本机 EndpointId：窗口里能看、能一键复制，手机端配对要用它
     self_id: Mutex<String>,
     /// 鼠标是否停在那枚「本机 ID」胶囊上
@@ -324,6 +326,7 @@ impl App {
             failed: FailedStore::open(dir),
             origins: Origins::open(dir),
             fail: Mutex::new(None),
+            fail_box: Mutex::new(None),
             self_id: Mutex::new(String::new()),
             id_hover: AtomicIsize::new(0),
         }
@@ -2967,10 +2970,43 @@ fn fail_buttons(panel: RECT) -> (RECT, RECT, RECT) {
     (retry, open, close)
 }
 
-/// 失败详情：原始路径 + 大小/时间/次数/目标 + 原因。不可滚动，内容按两行截断即可。
+/// 量一段按宽度折行的文本有多高（画之前先把面板算准）。
+unsafe fn text_h(hdc: HDC, s: &str, width: i32, font: WPARAM, flags: u32) -> i32 {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: width.max(1),
+        bottom: 0,
+    };
+    let wide_text = wide(s);
+    let old = SelectObject(hdc, font as _);
+    DrawTextW(hdc, wide_text.as_ptr(), -1, &mut rc, flags | DT_CALCRECT);
+    SelectObject(hdc, old);
+    (rc.bottom - rc.top).max(1)
+}
+
+/// 失败详情：原始路径 + 大小/时间/次数/目标 + 原因。面板高度跟着内容走，不留空。
 unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
     let Some(f) = app.fail_of(id) else { return };
-    let panel = detail_rect(w, h);
+    let pad = 16;
+    let pw = (w - 120).clamp(360, 620);
+    let text_w = pw - pad * 2 - 24;
+    let path_h = text_h(hdc, &f.path, text_w, small_font(), DT_WORDBREAK | DT_NOPREFIX).max(16);
+    let reason = format!("原因：{}", f.reason);
+    let reason_h = text_h(hdc, &reason, text_w, small_font(), DT_WORDBREAK | DT_NOPREFIX);
+    // 标题 12+22 / 间隔 10 / 正文 / 间隔 12 / 按钮 30 / 底 16
+    let body_h = 12 + 14 + 4 + path_h + 10 + 16 + 8 + reason_h + 12;
+    let ph = (12 + 22 + 10 + body_h + 12 + 30 + 16).min((h - 90).max(220));
+    let left = (w - pw) / 2;
+    let top = ((h - ph) / 2 - 10).max(64);
+    let panel = RECT {
+        left,
+        top,
+        right: left + pw,
+        bottom: top + ph,
+    };
+    *app.fail_box.lock().unwrap() = Some(panel);
+
     let shadow = RECT {
         left: panel.left + 6,
         top: panel.top + 8,
@@ -2984,10 +3020,10 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
         hdc,
         &format!("发送失败 · {}", f.name),
         RECT {
-            left: panel.left + 16,
+            left: panel.left + pad,
             top: panel.top + 12,
-            right: panel.right - 16,
-            bottom: panel.top + 42,
+            right: panel.right - pad,
+            bottom: panel.top + 34,
         },
         ui_font(),
         C_FAIL,
@@ -2996,27 +3032,24 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
 
     let (retry, open, close) = fail_buttons(panel);
     let body = RECT {
-        left: panel.left + 16,
-        top: panel.top + 46,
-        right: panel.right - 16,
+        left: panel.left + pad,
+        top: panel.top + 44,
+        right: panel.right - pad,
         bottom: retry.top - 12,
     };
     fill_round(hdc, body, C_SUNK, C_BORDER, 6);
 
-    let pad = 12;
-    let path_box = RECT {
-        left: body.left + pad,
-        top: body.top + pad,
-        right: body.right - pad,
-        bottom: body.top + pad + 40,
-    };
+    let inner_l = body.left + 12;
+    let inner_r = body.right - 12;
+
     text_in(
         hdc,
         "原始路径",
         RECT {
-            top: body.top + pad - 2,
-            bottom: body.top + pad + 12,
-            ..path_box
+            left: inner_l,
+            top: body.top + 12,
+            right: inner_r,
+            bottom: body.top + 26,
         },
         small_font(),
         C_FAINT,
@@ -3026,13 +3059,14 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
         hdc,
         &f.path,
         RECT {
-            top: body.top + pad + 14,
-            bottom: body.top + pad + 52,
-            ..path_box
+            left: inner_l,
+            top: body.top + 30,
+            right: inner_r,
+            bottom: body.top + 30 + path_h,
         },
         small_font(),
         C_INK,
-        DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+        DT_WORDBREAK | DT_NOPREFIX,
     );
 
     let meta = format!(
@@ -3046,32 +3080,34 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
             format!(" · 目标 {}", f.peer)
         }
     );
+    let meta_top = body.top + 30 + path_h + 10;
     text_in(
         hdc,
         &meta,
         RECT {
-            left: body.left + pad,
-            top: body.top + 74,
-            right: body.right - pad,
-            bottom: body.top + 92,
+            left: inner_l,
+            top: meta_top,
+            right: inner_r,
+            bottom: meta_top + 16,
         },
         small_font(),
         C_DIM,
         DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
+    let reason_top = meta_top + 24;
     text_in(
         hdc,
-        &format!("原因：{}", f.reason),
+        &reason,
         RECT {
-            left: body.left + pad,
-            top: body.top + 96,
-            right: body.right - pad,
-            bottom: body.bottom - pad,
+            left: inner_l,
+            top: reason_top,
+            right: inner_r,
+            bottom: reason_top + reason_h,
         },
         small_font(),
         C_AMBER,
-        DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+        DT_WORDBREAK | DT_NOPREFIX,
     );
 
     fill_round(hdc, retry, 0x002B_2214, C_FAIL, 6);
@@ -3102,13 +3138,13 @@ unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
 }
-
 unsafe fn click_fail(app: &App, hwnd: HWND, w: i32, h: i32, lp: LPARAM) {
     let pt = POINT {
         x: (((lp & 0xFFFF) as i16) as i32),
         y: (((lp >> 16) & 0xFFFF) as i16) as i32,
     };
-    let panel = detail_rect(w, h);
+    // 面板高度按内容算，命中范围只能沿用上一帧画出来的几何
+    let panel = (*app.fail_box.lock().unwrap()).unwrap_or_else(|| detail_rect(w, h));
     if !hit(&panel, pt) {
         app.close_fail();
         InvalidateRect(hwnd, ptr::null(), 0);
