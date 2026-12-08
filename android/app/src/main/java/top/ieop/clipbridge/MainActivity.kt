@@ -1563,6 +1563,46 @@ private fun shareFile(ctx: Context, ref: String, name: String = "") {
     }.onFailure { toast(ctx, "分享失败：${it.message}") }
 }
 
+/** 给人看的路径：content:// 反推不出真实路径，收到的文件一律在「下载」下。 */
+private fun friendlyPath(ref: String, name: String): String {
+    val shown = name.ifBlank { runCatching { Uri.parse(ref).lastPathSegment }.getOrNull().orEmpty() }
+    return if (ref.startsWith("content://")) {
+        "内部存储/Download/" + shown.ifBlank { "…" }
+    } else {
+        ref
+    }
+}
+
+/**
+ * 看不到 / 打不开的时候，直接把路径摊出来——总比一句「打不开」强。
+ * 用系统 AlertDialog（不是 Compose 的），这样在非 Compose 的调用点也能用。
+ */
+private fun showPathDialog(ctx: Context, title: String, ref: String, name: String = "") {
+    val shown = friendlyPath(ref, name)
+    val body = buildString {
+        append(shown)
+        if (ref.isNotBlank() && ref != shown) append("\n\n原始引用：").append(ref)
+        if (shown.startsWith("/data/") || (shown.contains("/files/") && !shown.contains("/storage/"))) {
+            append("\n\n这是 app 私有目录，文件管理看不到；要给别人就用「分享」。")
+        }
+    }
+    runCatching {
+        android.app.AlertDialog.Builder(ctx)
+            .setTitle(title)
+            .setMessage(body)
+            .setPositiveButton("复制路径") { d, _ ->
+                writeClipboard(ctx, shown)
+                toast(ctx, "路径已复制")
+                d.dismiss()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }.onFailure {
+        // 没有 Activity 上下文（极端情况）就只能退化成 toast
+        toast(ctx, shown)
+    }
+}
+
 /**
  * 「打开文件位置」：安卓没有资源管理器，能做的就是把系统文件管理拉到「下载」目录。
  * 收到的文件都导到公共下载（MediaStore），所以固定打开 primary:Download 这一层；
@@ -1572,7 +1612,7 @@ private fun openLocation(ctx: Context, ref: String, name: String = "") {
     val public = ref.startsWith("content://") ||
         ref.contains("/Download/") || ref.contains("/Downloads/")
     if (!public) {
-        toast(ctx, "这个文件在 app 私有目录里，文件管理看不到")
+        showPathDialog(ctx, "文件在 app 私有目录里", ref, name)
         return
     }
     val toDownload = runCatching {
@@ -1601,7 +1641,7 @@ private fun openLocation(ctx: Context, ref: String, name: String = "") {
         )
         true
     }.getOrDefault(false)
-    if (!filesApp) toast(ctx, "这台手机没有能打开文件夹的应用")
+    if (!filesApp) showPathDialog(ctx, "这台手机没有能打开文件夹的应用", ref, name)
 }
 
 private fun openFile(ctx: Context, ref: String, name: String = "") {
@@ -1610,14 +1650,14 @@ private fun openFile(ctx: Context, ref: String, name: String = "") {
         installApk(ctx, ref, name.ifBlank { File(ref).name })
         return
     }
+    val shown = name.ifBlank { File(ref).name }
     runCatching {
-        val shown = name.ifBlank { File(ref).name }
         val view = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uriOf(ctx, ref), mimeOfName(shown))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         ctx.startActivity(view)
-    }.onFailure { toast(ctx, "没有能打开它的 app") }
+    }.onFailure { showPathDialog(ctx, "没有能打开它的 app", ref, shown) }
 }
 
 /**
@@ -1673,7 +1713,7 @@ private fun installApk(ctx: Context, ref: String, name: String) {
         true
     }.getOrDefault(false)
     if (!ok) {
-        toast(ctx, "安装包读不出来，可能已经被删了")
+        showPathDialog(ctx, "安装包读不出来（可能已经被删了）", ref, name)
         return
     }
 
