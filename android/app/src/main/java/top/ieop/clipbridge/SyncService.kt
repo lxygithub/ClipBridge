@@ -53,6 +53,8 @@ class SyncService : Service(), BridgeListener {
         Notifier.ensureChannels(this)
         // 服务可能先于 Activity 起来（开机自启），历史也在这里读一次
         BridgeState.attach(this)
+        // 发送失败记录同理：后台发出去的东西也得留痕
+        FailedSends.attach(this)
         watchNetwork()
         watchHealth()
     }
@@ -339,11 +341,11 @@ class SyncService : Service(), BridgeListener {
     override fun onFileSent(name: String, ok: Boolean) {
         if (ok) {
             // 文件本体在电脑上，条目里只留流水，点开提示位置
+            InFlight.ok(name)
             BridgeState.pushFile(name = name, size = 0, path = null, outgoing = true)
         } else {
-            BridgeState.push(
-                ClipItem(seq = 0, text = "发送失败 · $name", outgoing = true)
-            )
+            // 校验没过：把 outbox 里那份副本挂到失败记录上，列表里能重发
+            InFlight.fail(this, name, "电脑校验没过（传输中断）")
         }
         Notifier.showFileSent(this, name, ok)
     }

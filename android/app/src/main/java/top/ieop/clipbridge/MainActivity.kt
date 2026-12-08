@@ -99,6 +99,20 @@ private fun queryName(ctx: Context, uri: android.net.Uri): String {
     return (name ?: fallback).replace(Regex("[\\\\/:*?\"<>|]"), "_")
 }
 
+/** 从 content Uri 里取文件大小：providers 给 SIZE 就用它，不给就按文件描述符量。 */
+private fun querySize(ctx: Context, uri: android.net.Uri): Long {
+    val fromCol = runCatching {
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+            if (idx >= 0 && c.moveToFirst()) c.getLong(idx) else -1L
+        }
+    }.getOrNull() ?: -1L
+    if (fromCol > 0) return fromCol
+    return runCatching {
+        ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+    }.getOrNull()?.takeIf { it > 0 } ?: 0L
+}
+
 /** 方向 3「一条通道」的色板。 */
 object Palette {
     val void = Color(0xFF070E15)
@@ -109,9 +123,13 @@ object Palette {
     val faint = Color(0xFF8493A3)
     val amber = Color(0xFFFFB454)
     val teal = Color(0xFF4FD1C5)
+
+    /** 发送失败：和电脑端 C_FAIL(#FF7A7A) 同一支红 */
+    val fail = Color(0xFFFF7A7A)
 }
 
 private val clockFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+private val shortFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
 /**
  * 主界面：一条通道。
@@ -132,6 +150,7 @@ class MainActivity : ComponentActivity() {
         Notifier.ensureChannels(this)
         // M4：把上次的历史读回时间线（最多 200 条）
         BridgeState.attach(this)
+        FailedSends.attach(this)
         askNotificationPermission()
         // Android 9 及以下：收到的文件要写公共「下载」目录，先要到存储权限（10+ 走 MediaStore，不需要）
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
@@ -147,6 +166,7 @@ class MainActivity : ComponentActivity() {
             // 手动钉住的目标是 UI 状态：在电脑页一点就要立刻生效（节点卡、历史命名空间都跟着变）
             var pinned by remember { mutableStateOf(prefs.pinnedPeer) }
             var peersPage by remember { mutableStateOf(false) }
+            var failedPage by remember { mutableStateOf(false) }
 
             val pickPeer: (String) -> Unit = { id ->
                 val next = id.trim()
@@ -169,10 +189,13 @@ class MainActivity : ComponentActivity() {
                     onPick = pickPeer,
                     onBack = { peersPage = false }
                 )
+            } else if (failedPage) {
+                FailedPage(onBack = { failedPage = false })
             } else {
                 ChannelScreen(
                     peerId = pinned.ifBlank { prefs.peerId },
                     onOpenPeers = { peersPage = true },
+                    onOpenFailed = { failedPage = true },
                     onSaveRelay = { relay ->
                         val changed = relay.trim() != prefs.relay
                         prefs.relay = relay
@@ -237,6 +260,7 @@ class MainActivity : ComponentActivity() {
 private fun ChannelScreen(
     peerId: String,
     onOpenPeers: () -> Unit,
+    onOpenFailed: () -> Unit,
     onSaveRelay: (String) -> Unit
 ) {
     val ctx = LocalContext.current
@@ -279,21 +303,11 @@ private fun ChannelScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         Thread {
             val name = queryName(ctx, uri)
-            val tmp = File(ctx.cacheDir, name)
-            val okCopy = runCatching {
-                ctx.contentResolver.openInputStream(uri)!!.use { input ->
-                    tmp.outputStream().use { input.copyTo(it) }
-                }
-                true
-            }.getOrDefault(false)
-            if (!okCopy) {
-                Handler(Looper.getMainLooper()).post { toast(ctx, "读取文件失败") }
-                return@Thread
-            }
-            val ok = runCatching { Native.nativeSendFile(tmp.absolutePath) }.getOrDefault(false)
-            tmp.delete()
+            val size = querySize(ctx, uri)
+            // 统一走 Sender：它会把文件落一份到 outbox，发不出去就留成一条失败记录
+            val ok = Sender.file(ctx, uri.toString(), name, size)
             Handler(Looper.getMainLooper()).post {
-                toast(ctx, if (ok) "已发送，等待电脑校验" else "发送失败：未连接")
+                toast(ctx, if (ok) "已发送，等待电脑校验" else "发送失败，已记在顶部红色条里")
             }
         }.start()
     }
@@ -352,6 +366,13 @@ private fun ChannelScreen(
             link = link,
             onClick = onOpenPeers
         )
+
+        // 有发送失败就先把它顶在最上面：写在时间线底下等于没有
+        val failed by FailedSends.list.collectAsState()
+        if (failed.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            FailedEntryRow(count = failed.size, onClick = onOpenFailed)
+        }
 
         Spacer(Modifier.height(14.dp))
         Row {
@@ -433,10 +454,10 @@ private fun ChannelScreen(
                 val text = readClipboard(ctx)
                 if (!text.isNullOrBlank()) {
                     Thread {
-                        val ok = runCatching { Native.nativeSendText(text) }.getOrDefault(false)
+                        val ok = Sender.text(ctx, text)
                         if (ok) BridgeState.markSent(text)
                         (ctx as? ComponentActivity)?.runOnUiThread {
-                            toast(ctx, if (ok) "已发送到电脑" else "发送失败：未连接")
+                            toast(ctx, if (ok) "已发送到电脑" else "发送失败，已记在顶部红色条里")
                         }
                     }.start()
                     return@OutlineAction
@@ -448,7 +469,7 @@ private fun ChannelScreen(
                 }
                 Thread {
                     val png = bitmapToPng(bmp)
-                    val ok = runCatching { Native.nativeSendImage(png) }.getOrDefault(false)
+                    val ok = Sender.image(ctx, png, "剪贴板图片-${System.currentTimeMillis()}.png")
                     if (ok) {
                         // 发出去的图留一份本地副本，时间线里才有缩略图可看
                         val dir = File(ctx.filesDir, "sent_images").apply { mkdirs() }
@@ -460,7 +481,7 @@ private fun ChannelScreen(
                         toast(
                             ctx,
                             if (ok) "已发送图片 ${bmp.width}×${bmp.height}"
-                            else "发送失败：未连接"
+                            else "发送失败，已记在顶部红色条里"
                         )
                     }
                 }.start()
@@ -507,9 +528,9 @@ private fun ChannelScreen(
                                 val ok = if (img != null) {
                                     val png = runCatching { File(img).readBytes() }.getOrNull()
                                     if (png == null) false
-                                    else runCatching { Native.nativeSendImage(png) }.getOrDefault(false)
+                                    else Sender.image(ctx, png, "图片-${item.ts}.png")
                                 } else {
-                                    runCatching { Native.nativeSendText(item.text) }.getOrDefault(false)
+                                    Sender.text(ctx, item.text)
                                 }
                                 if (ok) {
                                     if (img != null) {
@@ -519,7 +540,7 @@ private fun ChannelScreen(
                                     }
                                 }
                                 (ctx as? ComponentActivity)?.runOnUiThread {
-                                    toast(ctx, if (ok) "已发回电脑" else "发送失败：未连接")
+                                    toast(ctx, if (ok) "已发回电脑" else "发送失败，已记在顶部红色条里")
                                 }
                             }.start()
                             selected = null
@@ -791,16 +812,14 @@ private fun ImagePreviewPage(
             }
             OutlineAction("发回电脑", Palette.amber, Modifier.weight(1f)) {
                 Thread {
-                    val local = ref?.let { materialize(ctx, it, name) }
+                    val src = ref.orEmpty()
                     val ok = when {
                         item.imagePath != null -> readRef(ctx, item.imagePath)
-                            ?.let { png -> runCatching { Native.nativeSendImage(png) }.getOrDefault(false) }
+                            ?.let { png -> Sender.image(ctx, png, "图片-${item.ts}.png") }
                             ?: false
-                        local != null -> runCatching { Native.nativeSendFile(local) }.getOrDefault(false)
+                        src.isNotBlank() -> Sender.file(ctx, src, name, item.fileSize)
                         else -> false
                     }
-                    // 只为发出去抄的临时文件，用完就删
-                    if (item.imagePath == null && local != null && local != ref) File(local).delete()
                     if (ok) {
                         if (item.imagePath != null) {
                             BridgeState.pushImage(item.imagePath, item.imageW, item.imageH, outgoing = true)
@@ -809,7 +828,7 @@ private fun ImagePreviewPage(
                         }
                     }
                     Handler(Looper.getMainLooper()).post {
-                        toast(ctx, if (ok) "已发回电脑" else "发送失败：未连接")
+                        toast(ctx, if (ok) "已发回电脑" else "发送失败，已记在顶部红色条里")
                         if (ok) onSent()
                     }
                 }.start()
@@ -1166,6 +1185,181 @@ private fun PeerListScreen(
                 ) { Text("加入列表", color = Palette.teal, fontSize = 12.sp) }
                 Spacer(Modifier.height(22.dp))
             }
+        }
+    }
+}
+
+/** 时间线上面那条红色入口：有失败就把人往里引，别让记录埋在底下。 */
+@Composable
+private fun FailedEntryRow(count: Int, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Color(0x14FF7A7A), RoundedCornerShape(3.dp))
+            .border(1.dp, Palette.fail, RoundedCornerShape(3.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("!", color = Palette.fail, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text("发送失败 · $count 条", color = Palette.fail, fontSize = 12.sp, letterSpacing = 0.6.sp)
+            Spacer(Modifier.height(2.dp))
+            Text("没送达，点开可以重发、打开或忽略", color = Palette.faint, fontSize = 9.sp)
+        }
+        Text("›", color = Palette.fail, fontSize = 18.sp)
+    }
+}
+
+/**
+ * 发送失败页（独立页面，和电脑页同一套做法）：一条条列出来，点某条就地展开详情，
+ * 给「重新发送 / 打开位置 / 忽略」。记录形状和电脑端 failed.json 对齐。
+ */
+@Composable
+private fun FailedPage(onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val rows by FailedSends.list.collectAsState()
+    var openId by remember { mutableStateOf(0L) }
+    var busyId by remember { mutableStateOf(0L) }
+
+    BackHandler(onBack = onBack)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Palette.void)
+            .statusBarsPadding()
+            .padding(horizontal = 18.dp)
+    ) {
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier.size(40.dp).clickable(onClick = onBack),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("‹", color = Palette.dim, fontSize = 24.sp)
+            }
+            Spacer(Modifier.width(4.dp))
+            Text("发送失败", color = Palette.ink, fontSize = 15.sp)
+            Spacer(Modifier.weight(1f))
+            Text("${rows.size} 条 · 重发成功会自动消失", color = Palette.faint, fontSize = 9.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+
+        if (rows.isEmpty()) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
+                Text(
+                    "没有发送失败的记录。\n发出去的东西都到电脑上了。",
+                    color = Palette.faint,
+                    fontSize = 12.sp,
+                    lineHeight = 22.sp
+                )
+            }
+            return@Column
+        }
+
+        LazyColumn(Modifier.weight(1f)) {
+            items(rows, key = { it.id }) { r ->
+                val expanded = openId == r.id
+                val busy = busyId == r.id
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Palette.panel, RoundedCornerShape(3.dp))
+                        .border(
+                            1.dp,
+                            if (expanded) Palette.fail else Palette.fail.copy(alpha = 0.45f),
+                            RoundedCornerShape(3.dp)
+                        )
+                        .clickable { openId = if (expanded) 0L else r.id }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("!", color = Palette.fail, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                        Spacer(Modifier.width(9.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                r.name,
+                                color = Palette.fail,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                (if (r.size > 0) humanSize(r.size) + " · " else "") +
+                                    shortFormat.format(Date(r.ts)) +
+                                    " · 已试 ${r.tries} 次" +
+                                    if (r.peer.isNotBlank()) " · 发往 ${r.peer}" else "",
+                                color = Palette.faint,
+                                fontSize = 8.sp,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                        Text(if (expanded) "⌃" else "⌄", color = Palette.faint, fontSize = 12.sp)
+                    }
+
+                    if (expanded) {
+                        Spacer(Modifier.height(10.dp))
+                        Text("原始位置", color = Palette.faint, fontSize = 8.sp, letterSpacing = 1.2.sp)
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            when {
+                                r.kind == "text" -> "（文本，正文已保存，重发即可）"
+                                r.source.isBlank() -> "（没有留下位置）"
+                                else -> r.source
+                            },
+                            color = Palette.ink,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 15.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text("原因：${r.reason}", color = Palette.amber, fontSize = 10.sp, lineHeight = 16.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlineAction(
+                                if (busy) "重试中…" else "重新发送",
+                                Palette.fail,
+                                Modifier.weight(1f)
+                            ) {
+                                if (busy) return@OutlineAction
+                                busyId = r.id
+                                Thread({
+                                    val msg = Sender.retry(ctx, r)
+                                    Handler(Looper.getMainLooper()).post {
+                                        busyId = 0L
+                                        toast(ctx, msg)
+                                        if (FailedSends.get(r.id) == null) openId = 0L
+                                    }
+                                }, "failed-retry").start()
+                            }
+                            OutlineAction("打开位置", Palette.dim, Modifier.weight(1f)) {
+                                if (r.kind == "text") {
+                                    writeClipboard(ctx, r.text)
+                                    toast(ctx, "文本已复制到剪贴板")
+                                } else {
+                                    val ref = r.copy.ifBlank { r.source }
+                                    if (ref.isBlank() || !refExists(ctx, ref)) {
+                                        toast(ctx, "原始文件已经不在了")
+                                    } else {
+                                        openFile(ctx, ref, r.name)
+                                    }
+                                }
+                            }
+                            OutlineAction("忽略", Palette.dim, Modifier.weight(0.7f)) {
+                                FailedSends.remove(r.id)
+                                openId = 0L
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            item { Spacer(Modifier.height(18.dp)) }
         }
     }
 }

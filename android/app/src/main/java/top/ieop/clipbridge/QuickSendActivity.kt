@@ -55,6 +55,7 @@ class QuickSendActivity : ComponentActivity() {
         SyncService.start(this)
         // 时间线要落盘就得先 attach（否则发完这条只活在内存里，一进主界面就被磁盘旧数据替换）
         BridgeState.attach(this)
+        FailedSends.attach(this)
 
         when (intent?.action) {
             ACTION_SEND_CLIP -> wantClipboard = true
@@ -131,17 +132,13 @@ class QuickSendActivity : ComponentActivity() {
 
     private fun runSendImage(png: ByteArray) {
         Thread({
-            var ok = false
-            var tries = 0
-            while (!ok && tries < 12) {
-                ok = runCatching { Native.nativeSendImage(png) }.getOrDefault(false)
-                if (!ok) {
-                    tries++
-                    Thread.sleep(300)
-                }
-            }
+            // 服务刚被拉起时桥还没就绪：重试 12 次 x 300ms，还是不行就记一条失败
+            val ok = Sender.image(
+                this, png, "图片-${System.currentTimeMillis()}.png",
+                reason = "电脑未连接（重试 12 次）", retries = 12, gapMs = 300
+            )
             runOnUiThread {
-                toast(if (ok) "已发送图片到电脑" else "发送失败：电脑未连接")
+                toast(if (ok) "已发送图片到电脑" else "发送失败，已记在 app 里的「发送失败」")
                 finish()
             }
         }, "quick-send-image").start()
@@ -204,20 +201,14 @@ class QuickSendActivity : ComponentActivity() {
      */
     private fun runSend(text: String) {
         Thread({
-            var ok = false
-            var tries = 0
-            while (!ok && tries < 12) {
-                ok = runCatching { Native.nativeSendText(text) }.getOrDefault(false)
-                if (!ok) {
-                    tries++
-                    Thread.sleep(300)
-                }
-            }
+            val ok = Sender.text(
+                this, text, reason = "电脑未连接（重试 12 次）", retries = 12, gapMs = 300
+            )
             // 分享面板这条路以前不写时间线：通道明明发成功了，用户回头在列表里找不到，
             // 看起来就像「没发出去」。发成功就补一条 outgoing 记录。
             if (ok) BridgeState.markSent(text)
             runOnUiThread {
-                toast(if (ok) "已发送到电脑" else "发送失败：电脑未连接")
+                toast(if (ok) "已发送到电脑" else "发送失败，已记在 app 里的「发送失败」")
                 finish()
             }
         }, "quick-send").start()
@@ -236,33 +227,19 @@ class QuickSendActivity : ComponentActivity() {
             var sent = 0
             for (uri in uris) {
                 val name = displayName(uri)
-                val tmp = File(cacheDir, name)
-                val copied = runCatching {
-                    contentResolver.openInputStream(uri)!!.use { input ->
-                        tmp.outputStream().use { input.copyTo(it) }
-                    }
-                    true
-                }.getOrDefault(false)
-                if (!copied) continue
-
-                var ok = false
-                var tries = 0
-                while (!ok && tries < 12) {
-                    ok = runCatching { Native.nativeSendFile(tmp.absolutePath) }.getOrDefault(false)
-                    if (!ok) {
-                        tries++
-                        Thread.sleep(300)
-                    }
-                }
-                tmp.delete()
+                // Sender 会先落一份到 outbox：失败时这条副本就是重发的依据
+                val ok = Sender.file(
+                    this, uri.toString(), name, 0L,
+                    reason = "电脑未连接（重试 12 次）", retries = 12, gapMs = 300
+                )
                 if (ok) sent++
             }
             runOnUiThread {
                 toast(
                     when {
-                        sent == 0 -> "发送失败：电脑未连接"
+                        sent == 0 -> "发送失败，已记在 app 里的「发送失败」"
                         sent == uris.size -> "已发送 $sent 个文件到电脑"
-                        else -> "已发送 $sent/${uris.size} 个文件"
+                        else -> "已发送 $sent/${uris.size} 个文件，失败的已记下"
                     }
                 )
                 finish()
