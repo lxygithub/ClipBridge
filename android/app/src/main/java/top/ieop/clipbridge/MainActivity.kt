@@ -214,6 +214,16 @@ class MainActivity : ComponentActivity() {
      */
     override fun onResume() {
         super.onResume()
+        // 刚从「允许安装未知应用」授权页回来：把上次点的那个安装包接着装完
+        if (PendingApk.ref.isNotBlank() &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
+        ) {
+            val ref = PendingApk.ref
+            val name = PendingApk.name
+            PendingApk.ref = ""
+            PendingApk.name = ""
+            installApk(this, ref, name)
+        }
         // 前台节奏：更勤的探活，并且立刻踢一次（2.5s 探不通就断开重连，不等一分钟）
         runCatching { Native.nativeSetForeground(true) }
         if (!prefs.isConfigured) return
@@ -1529,6 +1539,11 @@ private fun shareFile(ctx: Context, ref: String, name: String = "") {
 }
 
 private fun openFile(ctx: Context, ref: String, name: String = "") {
+    // 安装包要单独走安装流程：直接甩 ACTION_VIEW 会被系统判「没有权限安装」
+    if (name.ifBlank { File(ref).name }.lowercase().endsWith(".apk")) {
+        installApk(ctx, ref, name.ifBlank { File(ref).name })
+        return
+    }
     runCatching {
         val shown = name.ifBlank { File(ref).name }
         val view = Intent(Intent.ACTION_VIEW).apply {
@@ -1537,6 +1552,75 @@ private fun openFile(ctx: Context, ref: String, name: String = "") {
         }
         ctx.startActivity(view)
     }.onFailure { toast(ctx, "没有能打开它的 app") }
+}
+
+/**
+ * 装一个 APK。两个坑：
+ *  1. 清单里没有 REQUEST_INSTALL_PACKAGES，`canRequestPackageInstalls()` 恒 false，系统一律拒绝——
+ *     这条权限是普通权限，装上就有，不用弹窗申请；
+ *  2. 还差用户级的「允许此来源安装应用」（Android 8+ 按 app 单独授权）。没给就直接把人送到授权页，
+ *     回来再点一次就能装，比让用户自己翻设置快。
+ * 另外系统安装器只认真实文件：收到的东西落在「下载」是 content://，先抄到 cache 再交出去。
+ */
+private object PendingApk {
+    @Volatile var ref: String = ""
+    @Volatile var name: String = ""
+}
+
+private fun installApk(ctx: Context, ref: String, name: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        !ctx.packageManager.canRequestPackageInstalls()
+    ) {
+        // 记下来：从授权页回来时自动接着装，不用再点一次
+        PendingApk.ref = ref
+        PendingApk.name = name
+        toast(ctx, "先允许 ClipBridge 安装应用，回来会自动继续")
+        runCatching {
+            ctx.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${ctx.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_SECURITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+        return
+    }
+
+    val dir = File(ctx.cacheDir, "apk").apply { mkdirs() }
+    // 只留这一次要装的，别让旧安装包一直堆着
+    runCatching { dir.listFiles()?.forEach { if (it.name != name) it.delete() } }
+    val dest = File(dir, name.ifBlank { "app-${System.currentTimeMillis()}.apk" })
+    val ok = runCatching {
+        if (dest.isFile && dest.length() > 0L) return@runCatching true
+        (if (ref.startsWith("content://")) {
+            ctx.contentResolver.openInputStream(Uri.parse(ref))
+        } else {
+            File(ref).inputStream()
+        })?.use { input -> dest.outputStream().use { input.copyTo(it) } } ?: error("打不开 $ref")
+        true
+    }.getOrDefault(false)
+    if (!ok) {
+        toast(ctx, "安装包读不出来，可能已经被删了")
+        return
+    }
+
+    runCatching {
+        val uri = uriOf(ctx, dest.absolutePath)
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            // 低版本 ROM 只认 ClipData 这一层的授权
+            clipData = ClipData.newRawUri(dest.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(view)
+    }.onFailure { toast(ctx, "没有能安装它的应用：${it.message}") }
 }
 
 /**
