@@ -42,6 +42,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::clipimg;
+use crate::failed::{Failed, FailedStore, Origins};
 use crate::queue::Store;
 
 const WM_APP_REFRESH: u32 = WM_APP + 10;
@@ -98,6 +99,9 @@ const C_SEND: u32 = 0x005B_B9F5; // #F5B95B 琥珀
 const C_SEND_DIM: u32 = 0x0033_668A; // #8A6633 暗琥珀
 const C_RECV: u32 = 0x00C0_D37B; // #7BD3C0 青
 const C_RECV_DIM: u32 = 0x006B_7644; // #44766B 暗青
+/// 发送失败：偏红，和发/收的琥珀/青明确区分开
+const C_FAIL: u32 = 0x007A_7AFF; // #FF7A7A
+const C_FAIL_DIM: u32 = 0x0044_448A; // #8A4444
 
 /// 窗口与控件共用的画刷/字体（进程生命周期内复用）。
 static BG_BRUSH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
@@ -174,6 +178,8 @@ pub enum RowKind {
     Text { seq: u64, text: String },
     File { path: PathBuf },
     Image { path: PathBuf },
+    /// 发送失败的文件：点开是失败详情面板（重新发送 / 打开位置 / 忽略）
+    Failed { id: u64 },
 }
 
 pub struct Row {
@@ -246,6 +252,12 @@ pub struct App {
     detail_max: AtomicIsize,
     /// 图片预览：点图片（或图片类型的文件）进来的大图面板
     preview: Mutex<Option<Preview>>,
+    /// 发送失败记录（落盘 failed.json）
+    failed: FailedStore,
+    /// outbox 副本名 → 原始路径
+    origins: Origins,
+    /// 失败详情面板：Some(id)
+    fail: Mutex<Option<u64>>,
     /// 本机 EndpointId：窗口里能看、能一键复制，手机端配对要用它
     self_id: Mutex<String>,
     /// 鼠标是否停在那枚「本机 ID」胶囊上
@@ -309,6 +321,9 @@ impl App {
             detail_scroll: AtomicIsize::new(0),
             detail_max: AtomicIsize::new(0),
             preview: Mutex::new(None),
+            failed: FailedStore::open(dir),
+            origins: Origins::open(dir),
+            fail: Mutex::new(None),
             self_id: Mutex::new(String::new()),
             id_hover: AtomicIsize::new(0),
         }
@@ -355,6 +370,88 @@ impl App {
 
     fn preview_open(&self) -> bool {
         self.preview.lock().unwrap().is_some()
+    }
+
+    /// 记一次发送失败。`outbox_path` 是 outbox 里那份副本，原始路径从 origins 里还原。
+    pub fn record_fail(&self, outbox_path: &Path, reason: &str, peer: &str) {
+        let Some(name) = outbox_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+        else {
+            return;
+        };
+        let orig = self
+            .origins
+            .get(&name)
+            .unwrap_or_else(|| outbox_path.to_path_buf());
+        let size = std::fs::metadata(outbox_path).map(|m| m.len()).unwrap_or(0);
+        // 原因只留一行短句：`{err:#}` 常常是好几句叠一起，面板里塞不下
+        let short: String = reason
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        self.failed.record(&orig, &name, size, &short, peer);
+        self.refresh();
+    }
+
+    /// 发成功了：清掉同名的失败记录。
+    pub fn clear_fail(&self, name: &str) {
+        self.failed.remove_by_name(name);
+        self.origins.forget(name);
+    }
+
+    pub fn fail_list(&self) -> Vec<Failed> {
+        self.failed.list()
+    }
+
+    pub fn fail_of(&self, id: u64) -> Option<Failed> {
+        self.failed.get(id)
+    }
+
+    /// 重新发送：副本还在 outbox 就直接交给监视器重试，副本没了就从原始文件重新排队。
+    /// 返回给用户看的一句话。
+    pub fn retry_fail(&self, id: u64) -> String {
+        let Some(f) = self.failed.get(id) else {
+            return "这条记录已经不在了".to_string();
+        };
+        let copy = self.outbox.join(&f.name);
+        if copy.is_file() {
+            // 文件还在队列里：监视器每 2 秒就会重试一轮，这里不清记录——
+            // 真发成功了 watch_outbox 会自己把这条抹掉，发不出去就还留着
+            return format!("正在重试 · {}", f.name);
+        }
+        let orig = Path::new(&f.path);
+        if !orig.is_file() {
+            return format!("原始文件不在了：{}", f.path);
+        }
+        match self.queue_file(orig) {
+            Ok(_) => {
+                self.failed.remove(id);
+                format!("已重新排队 · {}", f.name)
+            }
+            Err(err) => format!("重新排队失败：{err}"),
+        }
+    }
+
+    /// 用户点「忽略」：只在列表里消失，文件本身不动。
+    pub fn dismiss_fail(&self, id: u64) {
+        self.failed.remove(id);
+    }
+
+    pub fn open_fail(&self, id: u64) {
+        *self.fail.lock().unwrap() = Some(id);
+    }
+
+    pub fn close_fail(&self) -> bool {
+        self.fail.lock().unwrap().take().is_some()
+    }
+
+    fn fail_open(&self) -> bool {
+        self.fail.lock().unwrap().is_some()
     }
 
     pub fn close_detail(&self) {
@@ -789,6 +886,11 @@ impl App {
                             self.thumbs.lock().unwrap().remove(path);
                         }
                     }
+                    // 失败记录是一行日志，不是文件：Delete 等于「忽略这条」
+                    RowKind::Failed { id } => {
+                        self.dismiss_fail(*id);
+                        n += 1;
+                    }
                 }
             }
         }
@@ -885,6 +987,10 @@ impl App {
         std::fs::create_dir_all(&self.outbox)?;
         if std::fs::hard_link(src, &dst).is_err() {
             std::fs::copy(src, &dst)?;
+        }
+        // 记下「这份副本是从哪来的」：失败记录要显示原始路径，重发也得回到源头
+        if let Some(name) = dst.file_name().map(|s| s.to_string_lossy().to_string()) {
+            self.origins.put(&name, src);
         }
         self.refresh();
         Ok(dst)
@@ -1064,6 +1170,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
                 if (*app).preview_open() {
                     // 预览面板开着：滚轮不做别的，免得列表在背后偷偷滚
+                } else if (*app).fail_open() {
+                    // 失败面板是固定内容，滚轮同样不穿透到列表
                 } else if (*app).detail_text().is_some() {
                     // 弹窗开着时滚轮只翻正文，不动列表
                     scroll_detail(&*app, hwnd, -(delta / 120) * 3);
@@ -1074,7 +1182,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSEMOVE => {
-            if is_hist && ((*app).detail_text().is_some() || (*app).preview_open()) {
+            if is_hist
+                && ((*app).detail_text().is_some() || (*app).preview_open() || (*app).fail_open())
+            {
                 return 0;
             }
             if is_hist {
@@ -1137,6 +1247,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 GetClientRect(hwnd, &mut rc);
                 if (*app).preview_open() {
                     click_preview(&*app, hwnd, rc.right, rc.bottom, lp);
+                    return 0;
+                }
+                if (*app).fail_open() {
+                    click_fail(&*app, hwnd, rc.right, rc.bottom, lp);
                     return 0;
                 }
                 if (*app).detail_text().is_some() {
@@ -1215,6 +1329,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if wp == VK_ESCAPE as usize {
                     if (*app).preview_open() {
                         (*app).close_preview();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if (*app).fail_open() {
+                        (*app).close_fail();
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if (*app).detail_text().is_some() {
                         (*app).close_detail();
@@ -1967,13 +2084,18 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
             let sel = app.is_selected(&row.key);
             let is_file = matches!(row.kind, RowKind::File { .. });
             let is_image = matches!(row.kind, RowKind::Image { .. });
+            let is_failed = matches!(row.kind, RowKind::Failed { .. });
             // 方向配色和手机端一致：发=琥珀，收=青。静默走暗档、悬浮提亮，边框 1px。
             // 选中行不提亮边框、只换底色 + 保持满色，免得和「悬浮」两套高亮打架。
-            let edge = match (row.outgoing, hot || sel) {
-                (true, true) => C_SEND,
-                (true, false) => C_SEND_DIM,
-                (false, true) => C_RECV,
-                (false, false) => C_RECV_DIM,
+            let edge = if is_failed {
+                if hot || sel { C_FAIL } else { C_FAIL_DIM }
+            } else {
+                match (row.outgoing, hot || sel) {
+                    (true, true) => C_SEND,
+                    (true, false) => C_SEND_DIM,
+                    (false, true) => C_RECV,
+                    (false, false) => C_RECV_DIM,
+                }
             };
             let face = if sel {
                 C_ROW_SEL
@@ -2006,7 +2128,9 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
             } else {
                 let icon_x = r.left + 15;
                 let icon_y = r.top + (ROW_H - 15) / 2;
-                if is_file {
+                if is_failed {
+                    draw_warn(hdc, icon_x, icon_y, if hot { C_FAIL } else { C_FAIL_DIM });
+                } else if is_file {
                     draw_doc(hdc, icon_x, icon_y, if hot { C_TEAL } else { C_DIM });
                 } else {
                     draw_copy(hdc, icon_x, icon_y, if hot { C_TEAL } else { C_DIM });
@@ -2027,7 +2151,7 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
                     bottom: r.bottom - 6,
                 },
                 ui_font(),
-                C_INK,
+                if is_failed { C_FAIL } else { C_INK },
                 DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
             text_in(
@@ -2084,6 +2208,11 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
     // 文本详情弹窗：铺在列表之上、提示之下
     if let Some(text) = app.detail_text() {
         draw_detail(hdc, app, &text, w, h);
+    }
+
+    // 失败详情：放在最后画，保证不会被别的面板压住
+    if let Some(id) = *app.fail.lock().unwrap() {
+        draw_fail(hdc, app, id, w, h);
     }
 
     // 浮动提示：复制成功之类，1.2 秒自动消失
@@ -2478,6 +2607,25 @@ unsafe fn draw_doc(hdc: HDC, x: i32, y: i32, color: u32) {
     DeleteObject(pen as _);
 }
 
+/// 发送失败的警示图标：一个三角 + 中间的竖线，15×15 的框里画。
+unsafe fn draw_warn(hdc: HDC, x: i32, y: i32, color: u32) {
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_pen = SelectObject(hdc, pen as _);
+    SelectObject(hdc, GetStockObject(NULL_BRUSH as i32) as _);
+    let mut tri = [
+        POINT { x: x + 7, y },
+        POINT { x: x + 15, y: y + 14 },
+        POINT { x, y: y + 14 },
+    ];
+    Polygon(hdc, tri.as_mut_ptr(), 3);
+    MoveToEx(hdc, x + 7, y + 5, ptr::null_mut());
+    LineTo(hdc, x + 7, y + 9);
+    MoveToEx(hdc, x + 7, y + 11, ptr::null_mut());
+    LineTo(hdc, x + 7, y + 12);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen as _);
+}
+
 /// 小文件夹图标（列表行右侧的「打开所在目录」按钮）。
 unsafe fn draw_folder(hdc: HDC, x: i32, y: i32, color: u32) {
     let brush = CreateSolidBrush(color);
@@ -2519,6 +2667,20 @@ unsafe fn refresh_rows(app: &App, hwnd: HWND) -> bool {
     let log_page = app.page() == 1;
     let peer_in = app.peer_label_in();
     let mut rows: Vec<Row> = Vec::new();
+
+    // 发送失败的置顶：这些是「我以为发出去了、对面其实没有」的，必须第一眼看到
+    if !log_page {
+        for f in app.fail_list() {
+            rows.push(Row {
+                key: format!("x{}", f.id),
+                kind: RowKind::Failed { id: f.id },
+                mtime: f.ts,
+                outgoing: true,
+                title: f.name.clone(),
+                meta: format!("发送失败 · {}", fmt_time(f.ts)),
+            });
+        }
+    }
 
     for it in app.items.lock().unwrap().iter() {
         let head: String = it
@@ -2680,7 +2842,12 @@ unsafe fn refresh_rows(app: &App, hwnd: HWND) -> bool {
         }
     }
 
-    rows.sort_by_key(|r| std::cmp::Reverse(r.mtime));
+    // 失败行永远压在最上面（它们的时间戳可能比最新条目旧，但不能被淹掉）
+    rows.sort_by(|a, b| {
+        let fa = matches!(a.kind, RowKind::Failed { .. });
+        let fb = matches!(b.kind, RowKind::Failed { .. });
+        fb.cmp(&fa).then(b.mtime.cmp(&a.mtime))
+    });
     rows.truncate(200);
     // 选中集合只保留还存在的行：条目被别人删了/自己发完移走了，选中项不能赖着不走
     {
@@ -2775,6 +2942,206 @@ unsafe fn scroll_detail(app: &App, hwnd: HWND, lines: i32) {
     }
 }
 
+/// 失败面板底部三枚按钮：(重新发送, 打开位置, 忽略)
+fn fail_buttons(panel: RECT) -> (RECT, RECT, RECT) {
+    let h = 30;
+    let top = panel.bottom - 16 - h;
+    let retry = RECT {
+        left: panel.left + 16,
+        top,
+        right: panel.left + 16 + 92,
+        bottom: panel.bottom - 16,
+    };
+    let open = RECT {
+        left: retry.right + 8,
+        top,
+        right: retry.right + 8 + 92,
+        bottom: retry.bottom,
+    };
+    let close = RECT {
+        left: panel.right - 16 - 76,
+        top,
+        right: panel.right - 16,
+        bottom: retry.bottom,
+    };
+    (retry, open, close)
+}
+
+/// 失败详情：原始路径 + 大小/时间/次数/目标 + 原因。不可滚动，内容按两行截断即可。
+unsafe fn draw_fail(hdc: HDC, app: &App, id: u64, w: i32, h: i32) {
+    let Some(f) = app.fail_of(id) else { return };
+    let panel = detail_rect(w, h);
+    let shadow = RECT {
+        left: panel.left + 6,
+        top: panel.top + 8,
+        right: panel.right + 6,
+        bottom: panel.bottom + 8,
+    };
+    fill_round(hdc, shadow, 0x000A_0F14, 0x000A_0F14, 10);
+    fill_round(hdc, panel, C_PANEL, C_BORDER, 10);
+
+    text_in(
+        hdc,
+        &format!("发送失败 · {}", f.name),
+        RECT {
+            left: panel.left + 16,
+            top: panel.top + 12,
+            right: panel.right - 16,
+            bottom: panel.top + 42,
+        },
+        ui_font(),
+        C_FAIL,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+
+    let (retry, open, close) = fail_buttons(panel);
+    let body = RECT {
+        left: panel.left + 16,
+        top: panel.top + 46,
+        right: panel.right - 16,
+        bottom: retry.top - 12,
+    };
+    fill_round(hdc, body, C_SUNK, C_BORDER, 6);
+
+    let pad = 12;
+    let path_box = RECT {
+        left: body.left + pad,
+        top: body.top + pad,
+        right: body.right - pad,
+        bottom: body.top + pad + 40,
+    };
+    text_in(
+        hdc,
+        "原始路径",
+        RECT {
+            top: body.top + pad - 2,
+            bottom: body.top + pad + 12,
+            ..path_box
+        },
+        small_font(),
+        C_FAINT,
+        DT_SINGLELINE | DT_VCENTER,
+    );
+    text_in(
+        hdc,
+        &f.path,
+        RECT {
+            top: body.top + pad + 14,
+            bottom: body.top + pad + 52,
+            ..path_box
+        },
+        small_font(),
+        C_INK,
+        DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    let meta = format!(
+        "{} · {} · 已尝试 {} 次{}",
+        human_size(f.size),
+        fmt_time(f.ts),
+        f.tries,
+        if f.peer.is_empty() {
+            String::new()
+        } else {
+            format!(" · 目标 {}", f.peer)
+        }
+    );
+    text_in(
+        hdc,
+        &meta,
+        RECT {
+            left: body.left + pad,
+            top: body.top + 74,
+            right: body.right - pad,
+            bottom: body.top + 92,
+        },
+        small_font(),
+        C_DIM,
+        DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    text_in(
+        hdc,
+        &format!("原因：{}", f.reason),
+        RECT {
+            left: body.left + pad,
+            top: body.top + 96,
+            right: body.right - pad,
+            bottom: body.bottom - pad,
+        },
+        small_font(),
+        C_AMBER,
+        DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    fill_round(hdc, retry, 0x002B_2214, C_FAIL, 6);
+    text_in(
+        hdc,
+        "重新发送",
+        retry,
+        small_font(),
+        C_FAIL,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    fill_round(hdc, open, C_PANEL, C_BORDER, 6);
+    text_in(
+        hdc,
+        "打开位置",
+        open,
+        small_font(),
+        C_DIM,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    fill_round(hdc, close, C_PANEL, C_BORDER, 6);
+    text_in(
+        hdc,
+        "忽略",
+        close,
+        small_font(),
+        C_DIM,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+unsafe fn click_fail(app: &App, hwnd: HWND, w: i32, h: i32, lp: LPARAM) {
+    let pt = POINT {
+        x: (((lp & 0xFFFF) as i16) as i32),
+        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+    };
+    let panel = detail_rect(w, h);
+    if !hit(&panel, pt) {
+        app.close_fail();
+        InvalidateRect(hwnd, ptr::null(), 0);
+        return;
+    }
+    let id = *app.fail.lock().unwrap();
+    let (retry, open, close) = fail_buttons(panel);
+    if hit(&retry, pt) {
+        if let Some(id) = id {
+            let msg = app.retry_fail(id);
+            app.set_hint(&msg);
+            app.close_fail();
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    } else if hit(&open, pt) {
+        if let Some(f) = id.and_then(|id| app.fail_of(id)) {
+            let path = PathBuf::from(&f.path);
+            if path.exists() {
+                open_in_explorer(hwnd, &path);
+            } else {
+                app.set_hint("原始文件已经不在了");
+            }
+        }
+        InvalidateRect(hwnd, ptr::null(), 0);
+    } else if hit(&close, pt) {
+        if let Some(id) = id {
+            app.dismiss_fail(id);
+        }
+        app.close_fail();
+        InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
+
 /// 在资源管理器里定位到这个文件。
 unsafe fn open_in_explorer(hwnd: HWND, path: &Path) {
     let explorer = wide("explorer.exe");
@@ -2861,6 +3228,7 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
                     Some(Action::Copy(text.clone()))
                 }
             }
+            Some(RowKind::Failed { id }) => Some(Action::FailInfo(*id)),
             Some(RowKind::Image { path, .. }) => {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -2904,6 +3272,11 @@ unsafe fn activate_row(app: &App, hwnd: HWND, pt: POINT) {
             InvalidateRect(hwnd, ptr::null(), 0);
             return;
         }
+        Some(Action::FailInfo(id)) => {
+            app.open_fail(id);
+            InvalidateRect(hwnd, ptr::null(), 0);
+            return;
+        }
         Some(Action::OpenDir(p)) => open_in_explorer(hwnd, &p),
         Some(Action::OpenFile(p)) => {
             ShellExecuteW(
@@ -2927,6 +3300,8 @@ enum Action {
     Preview(PathBuf),
     OpenDir(PathBuf),
     OpenFile(PathBuf),
+    /// 发送失败的文件：打开失败详情面板
+    FailInfo(u64),
 }
 
 /// 把剪贴板里的东西发出去（不做后台监听，只有用户明确粘贴才发）。

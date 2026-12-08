@@ -8,6 +8,7 @@
 //!   clipbridge recv --peer --relay          调试用：作为对端接收广播
 
 mod clipimg;
+mod failed;
 mod netif;
 mod queue;
 mod ui;
@@ -1432,8 +1433,18 @@ async fn watch_outbox(
     let _ = std::fs::create_dir_all(&sent);
     let cancelled = outbox.join("cancelled");
     let _ = std::fs::create_dir_all(&cancelled);
+    // 第一次看见这个文件的时间（判「等了太久还没连上」）+ 上次记失败的时间（限流）
+    let mut first_seen: std::collections::HashMap<PathBuf, std::time::Instant> =
+        std::collections::HashMap::new();
+    let mut noted: std::collections::HashMap<PathBuf, std::time::Instant> =
+        std::collections::HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
+        // 文件被删掉/移走后，等待计时别一直挂着
+        if first_seen.len() > 64 {
+            first_seen.retain(|p, _| p.exists());
+            noted.retain(|p, _| p.exists());
+        }
         let entries = match std::fs::read_dir(&outbox) {
             Ok(e) => e,
             Err(_) => continue,
@@ -1445,6 +1456,19 @@ async fn watch_outbox(
             }
             let conns = target_conns(&peers, &app).await;
             if conns.is_empty() {
+                // 对面一台都不在线：等 30 秒还没连上就落一条失败记录，
+                // 否则用户以为发出去了，实际上文件一直躺在 outbox 里
+                let since = *first_seen
+                    .entry(path.clone())
+                    .or_insert_with(std::time::Instant::now);
+                if since.elapsed() > Duration::from_secs(30) {
+                    note_fail(
+                        &app,
+                        &path,
+                        "对方未在线（没建立连接）",
+                        &mut noted,
+                    );
+                }
                 continue;
             }
             let mut all_ok = true;
@@ -1465,18 +1489,40 @@ async fn watch_outbox(
                         break;
                     }
                     all_ok = false;
+                    note_fail(&app, &path, &text, &mut noted);
                 }
             }
             if all_ok {
                 if let Some(name) = path.file_name() {
                     let _ = std::fs::rename(&path, sent.join(name));
+                    // 终于发出去了：把之前那条失败记录一并清掉
+                    app.clear_fail(&name.to_string_lossy());
                 }
+                first_seen.remove(&path);
+                noted.remove(&path);
                 println!("[outbox] sent {}", path.display());
             }
         }
     }
 }
 
+
+/// 记一条发送失败，同一文件每分钟最多记一次（监视器每 2 秒重试一轮，别把记录刷成流水账）。
+fn note_fail(
+    app: &std::sync::Arc<ui::App>,
+    path: &Path,
+    reason: &str,
+    noted: &mut std::collections::HashMap<PathBuf, std::time::Instant>,
+) {
+    let now = std::time::Instant::now();
+    if let Some(t) = noted.get(path) {
+        if now.duration_since(*t) < Duration::from_secs(60) {
+            return;
+        }
+    }
+    noted.insert(path.to_path_buf(), now);
+    app.record_fail(path, reason, &app.current_target_label());
+}
 
 /// 调试用接收端：模拟手机，验证广播与补发链路。
 async fn recv(secret: iroh::SecretKey, peer: &str, relay: &str) -> Result<()> {
