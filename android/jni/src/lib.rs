@@ -239,6 +239,28 @@ impl Session {
         );
     }
 
+    /// 发送进度（手机 → 电脑）。和接收共用一个方法名会被当成「正在接收」，
+    /// 所以单独走 onFileSendProgress，Kotlin 侧才能写出「发送到电脑 · 60%」。
+    fn notify_send_progress(&self, name: &str, done: u64, total: u64) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let Ok(n) = env.new_string(name) else { return };
+        let _ = env.call_method(
+            self.cb.as_obj(),
+            "onFileSendProgress",
+            "(Ljava/lang/String;JJ)V",
+            &[
+                JValue::Object(&JObject::from(n)),
+                JValue::Long(done as jlong),
+                JValue::Long(total as jlong),
+            ],
+        );
+    }
+
     /// 发送结果（PC 回 COMPLETE 时触发）：ok 为校验是否通过。
     fn notify_sent(&self, name: &str, ok: bool) {
         let Ok(mut env) = self.vm.attach_current_thread() else {
@@ -980,7 +1002,10 @@ impl Session {
     }
 
     /// 发一个文件到 PC：OFFER → ACCEPT → 数据流；COMPLETE 由 pump 侧回调。
-    fn send_file(&self, path: &str) -> bool {
+    ///
+    /// 用 `&Arc<Self>` 而不是 `&self`：进度 watcher 要在一个独立 task 里持有会话
+    /// （每 0.5s 回灌一次已发字节），拿到 `&Session` 没法 `'static`。
+    fn send_file(self: &Arc<Self>, path: &str) -> bool {
         let p = PathBuf::from(path);
         let meta = match std::fs::metadata(&p) {
             Ok(m) if m.is_file() => m,
@@ -1061,18 +1086,37 @@ impl Session {
                 }
             };
 
-            self.notify_progress(&name, offset, size);
             let flags = transfer::TransferFlags::new();
+            self.notify_send_progress(&name, offset, size);
+            // 每 0.5s 把 flags 里的已发字节回灌到通知和应用内进度条。
+            // 没有这个 watcher，界面只会停在第一次的 0%，看起来就像「没有进度」。
+            let watch_flags = Arc::clone(&flags);
+            let watch_name = name.clone();
+            let watch_sess = Arc::clone(self);
+            let watcher = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let done = watch_flags.offset();
+                    if watch_flags.state() == transfer::ST_CANCEL || done >= size {
+                        break;
+                    }
+                    watch_sess.notify_send_progress(&watch_name, done, size);
+                }
+            });
             let Ok((mut send, _recv)) = conn.open_bi().await else {
+                watcher.abort();
                 return false;
             };
             if protocol::write_frame(&mut send, protocol::MSG_FILE_DATA, id.as_bytes())
                 .await
                 .is_err()
             {
+                watcher.abort();
                 return false;
             }
-            match transfer::send_stream(&mut send, &p, offset, &flags).await {
+            let result = transfer::send_stream(&mut send, &p, offset, &flags).await;
+            watcher.abort();
+            match result {
                 Ok(outcome) => {
                     eprintln!("[jni] send {name} → {outcome:?}");
                     true

@@ -377,6 +377,13 @@ private fun ChannelScreen(
             onClick = onOpenPeers
         )
 
+        // 正在发的那一笔：应用内也要看得见进度，不能只靠通知栏
+        val sending by BridgeState.sending.collectAsState()
+        sending?.let { sp ->
+            Spacer(Modifier.height(10.dp))
+            SendProgressRow(sp)
+        }
+
         // 有发送失败就先把它顶在最上面：写在时间线底下等于没有
         val failed by FailedSends.list.collectAsState()
         if (failed.isNotEmpty()) {
@@ -1221,6 +1228,53 @@ private fun PeerListScreen(
                 Spacer(Modifier.height(22.dp))
             }
         }
+    }
+}
+
+/** 发送进度条：细一条，粘在节点卡下面，名字 + 百分比 + 已发/总量。 */
+@Composable
+private fun SendProgressRow(sp: BridgeState.SendProgress) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Palette.panel, RoundedCornerShape(3.dp))
+            .border(1.dp, Palette.border, RoundedCornerShape(3.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "发送到电脑 · ${sp.name}",
+                color = Palette.ink,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("${sp.percent}%", color = Palette.amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        }
+        Spacer(Modifier.height(8.dp))
+        // 自绘细进度条：一根槽 + 一根填充，避免为一条进度条引入额外组件
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(Palette.border, RoundedCornerShape(2.dp))
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth((sp.percent / 100f).coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .background(Palette.amber, RoundedCornerShape(2.dp))
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            humanSize(sp.done) + " / " + humanSize(sp.total),
+            color = Palette.faint,
+            fontSize = 8.sp,
+            letterSpacing = 0.8.sp
+        )
     }
 }
 

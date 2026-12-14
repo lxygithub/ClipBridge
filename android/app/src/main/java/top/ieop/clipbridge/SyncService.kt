@@ -332,6 +332,12 @@ class SyncService : Service(), BridgeListener {
         BridgeState.pushHistory(list)
     }
 
+    /** 手机发出去的进度：通知栏 + 应用内进度条一起推。 */
+    override fun onFileSendProgress(name: String, done: Long, total: Long) {
+        BridgeState.setSending(name, done, total)
+        Notifier.updateSendProgress(this, name, done, total)
+    }
+
     override fun onFileProgress(name: String, done: Long, total: Long) {
         // total == 0 是「被取消」的约定信号
         if (total <= 0) Notifier.showFileCanceled(this, name)
@@ -339,6 +345,8 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onFileSent(name: String, ok: Boolean) {
+        // 收尾：不管成没成，应用内的进度条都得撤掉
+        BridgeState.clearSending()
         if (ok) {
             // 文件本体在电脑上，条目里只留流水，点开提示位置
             InFlight.ok(name)

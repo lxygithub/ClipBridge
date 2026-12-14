@@ -20,6 +20,9 @@ object Notifier {
     const val FG_ID = 1
     const val FILE_ID = 2
 
+    /** 发送进度用独立 id：和「接收文件」同 id 会互相覆盖，一边发一边收就全乱了 */
+    const val SEND_ID = 3
+
     private const val TAG_TEXT = "clip_text"
 
     fun ensureChannels(ctx: Context) {
@@ -128,6 +131,33 @@ object Notifier {
         ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, b.build())
     }
 
+    /**
+     * 手机 → 电脑的进度。原来只有接收方向有进度通知，发送方向从头到尾静默，
+     * 大文件看着就像卡住了；这里和 updateFileProgress 对称一份。
+     */
+    fun updateSendProgress(ctx: Context, name: String, done: Long, total: Long) {
+        val pct = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
+        val open = PendingIntent.getActivity(
+            ctx, 4,
+            Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(ctx, CH_FILE)
+            .setSmallIcon(R.drawable.ic_shortcut_file)
+            .setContentTitle("发送到电脑 · $name")
+            .setContentText("$pct% · ${human(done)} / ${human(total)}")
+            .setProgress(100, pct, total <= 0)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(SEND_ID, n)
+    }
+
+    /** 撤掉发送进度通知（没送出去、不会有结果回调时用）。 */
+    fun cancelSendProgress(ctx: Context) {
+        runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(SEND_ID) }
+    }
+
     /** 手机发文件的结果。 */
     fun showFileSent(ctx: Context, name: String, ok: Boolean) {
         val open = PendingIntent.getActivity(
@@ -142,7 +172,10 @@ object Notifier {
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
-        ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, n)
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        // 发送方向的进度条要先收掉，否则「已发送」下面还挂着一条 100% 的 ongoing
+        nm.cancel(SEND_ID)
+        nm.notify(FILE_ID, n)
     }
 
     /** 用户取消接收：把进度通知换成一条「已取消」。 */

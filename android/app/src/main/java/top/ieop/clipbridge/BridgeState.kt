@@ -41,6 +41,21 @@ object BridgeState {
     /** 开着 VPN 时是否已把进程绑到物理网络（绕开 TUN）；电脑页右上角会标一下 */
     val vpnBypass = MutableStateFlow(false)
 
+    /** 正在发往电脑的那一笔：null = 没在发。应用内进度条读它 */
+    val sending = MutableStateFlow<SendProgress?>(null)
+
+    data class SendProgress(val name: String, val done: Long, val total: Long) {
+        val percent: Int get() = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+    }
+
+    fun setSending(name: String, done: Long, total: Long) {
+        sending.value = SendProgress(name, done, total)
+    }
+
+    fun clearSending() {
+        sending.value = null
+    }
+
     fun setVpnBypass(v: Boolean) {
         vpnBypass.value = v
     }

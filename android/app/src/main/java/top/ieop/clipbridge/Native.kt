@@ -80,6 +80,9 @@ interface BridgeListener {
     /** 文件接收进度，用于进度通知。 */
     fun onFileProgress(name: String, done: Long, total: Long) {}
 
+    /** 文件发送进度（手机 → 电脑）。和接收分开，界面才能写清方向。 */
+    fun onFileSendProgress(name: String, done: Long, total: Long) {}
+
     /** 手机发出去的文件，电脑回报校验结果。 */
     fun onFileSent(name: String, ok: Boolean) {}
 

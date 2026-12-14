@@ -287,7 +287,12 @@ object Sender {
         if (ok) {
             // 校验结果还没回来，副本先留着
             InFlight.put(InFlight.Pending("file", name, source, stage.absolutePath, bytes))
+            // 兜底：电脑万一没回 COMPLETE，进度条不能永远挂着
+            scheduleClear(name, 30_000L)
         } else {
+            // 根本没送出去：不会再有 onFileSent，进度条得当场撤掉
+            clearProgress(name)
+            Notifier.cancelSendProgress(ctx)
             FailedSends.record(ctx, "file", name, source, stage.absolutePath, "", bytes, reason)
         }
         return ok
@@ -306,8 +311,12 @@ object Sender {
         val ok = loop(retries, gapMs) { Native.nativeSendImage(png) }
         if (ok) {
             FailedSends.clearByName(name)
+            clearProgress(name)
+            Notifier.cancelSendProgress(ctx)
             return true
         }
+        clearProgress(name)
+        Notifier.cancelSendProgress(ctx)
         val stage = FailedSends.stagingPath(ctx, name)
         val wrote = runCatching { stage.writeBytes(png); true }.getOrDefault(false)
         FailedSends.record(
@@ -326,6 +335,7 @@ object Sender {
     ): Boolean {
         FailedSends.attach(ctx)
         val ok = loop(retries, gapMs) { Native.nativeSendText(text) }
+        clearProgress("")
         if (!ok) {
             val name = text.trim().lineSequence().firstOrNull().orEmpty().take(24).ifBlank { "（空文本）" }
             FailedSends.record(
@@ -389,6 +399,20 @@ object Sender {
                 return "原始文件已经不在了"
             }
         }
+    }
+
+    /** 进度条只认当前这一笔：名字对得上（或给空串=无条件）才清。 */
+    private fun clearProgress(name: String) {
+        val cur = BridgeState.sending.value ?: return
+        if (name.isBlank() || cur.name == name) BridgeState.clearSending()
+    }
+
+    /** 成功后延时兜底清理：正常情况下 onFileSent 会先把它清掉。 */
+    private fun scheduleClear(name: String, afterMs: Long) {
+        Thread({
+            runCatching { Thread.sleep(afterMs) }
+            clearProgress(name)
+        }, "send-progress-gc").apply { isDaemon = true }.start()
     }
 
     private fun loop(retries: Int, gapMs: Long, block: () -> Boolean): Boolean {
