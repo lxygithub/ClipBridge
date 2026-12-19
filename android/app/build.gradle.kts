@@ -1,3 +1,7 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -19,7 +23,7 @@ android {
         // 可用 -Pclipbridge.peers=<id,id> 覆盖（打包给别人时留空）。
         // 构建戳：CI 传 CLIPBRIDGE_BUILD（时间-短 sha），本地构建用当前时间兜底；设置弹窗底部显示，便于核对装的哪一版
         val stamp = System.getenv("CLIPBRIDGE_BUILD")
-            ?: java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())
+            ?: SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
         buildConfigField("String", "BUILD_STAMP", "\"$stamp\"")
         buildConfigField(
             "String",
