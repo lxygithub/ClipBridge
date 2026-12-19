@@ -29,6 +29,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -86,6 +88,159 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 剪贴板里的一条：kind = text / image / file。 */
+private data class ClipEntry(
+    val kind: String,
+    val text: String = "",
+    val uri: Uri? = null,
+    val mime: String = "",
+    val name: String = "",
+    val size: Long = 0L
+)
+
+/** 把剪贴板里所有条目读出来（不只看第 0 条）。顺序保持系统给的顺序。 */
+private fun readClipEntries(ctx: Context): List<ClipEntry> {
+    val clip = runCatching {
+        ctx.getSystemService(ClipboardManager::class.java)?.primaryClip
+    }.getOrNull() ?: return emptyList()
+    val desc = clip.description
+    val out = ArrayList<ClipEntry>(clip.itemCount)
+    for (i in 0 until clip.itemCount) {
+        val item = runCatching { clip.getItemAt(i) }.getOrNull() ?: continue
+        val uri = item.uri
+        val text = item.text?.toString()
+        if (uri != null) {
+            val mime = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+                ?: runCatching { desc?.getMimeType(i) }.getOrNull()
+                ?: ""
+            val name = queryName(ctx, uri)
+            val size = querySize(ctx, uri)
+            // 图片优先：相册/截图复制过来往往只有 uri 没有 text
+            if (mime.startsWith("image/") || text.isNullOrBlank()) {
+                out += ClipEntry(
+                    kind = if (mime.startsWith("image/")) "image" else "file",
+                    uri = uri, mime = mime, name = name, size = size
+                )
+                continue
+            }
+        }
+        if (!text.isNullOrBlank()) {
+            out += ClipEntry(kind = "text", text = text)
+        } else if (uri == null) {
+            val html = item.htmlText
+            if (!html.isNullOrBlank()) out += ClipEntry(kind = "text", text = html)
+        }
+    }
+    return out
+}
+
+/** 选择框里的一行：类型标签 + 内容预览，整行可点 = 发这一条。 */
+@Composable
+private fun ClipEntryRow(e: ClipEntry, onClick: () -> Unit) {
+    val ctx = LocalContext.current
+    val label = when (e.kind) {
+        "image" -> "图片"
+        "file" -> "文件"
+        else -> "文本"
+    }
+    val accent = if (e.kind == "text") Palette.teal else Palette.amber
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Palette.void, RoundedCornerShape(3.dp))
+            .border(1.dp, Palette.border, RoundedCornerShape(3.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (e.kind == "image" && e.uri != null) {
+            var bmp by remember(e.uri) { mutableStateOf<Bitmap?>(null) }
+            LaunchedEffect(e.uri) {
+                bmp = withContext(Dispatchers.IO) { decodeRefScaled(ctx, e.uri.toString(), 240) }
+            }
+            bmp?.let { b ->
+                Image(
+                    b.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.size(44.dp),
+                    contentScale = ContentScale.Crop
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Text(
+                when (e.kind) {
+                    "text" -> "$label · ${e.text.length} 字"
+                    else -> "$label" + if (e.size > 0) " · ${humanSize(e.size)}" else ""
+                },
+                color = accent,
+                fontSize = 9.sp,
+                letterSpacing = 0.8.sp
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                when (e.kind) {
+                    "text" -> e.text
+                    else -> e.name.ifBlank { e.uri?.toString().orEmpty() }
+                },
+                color = Palette.ink,
+                fontSize = 11.sp,
+                lineHeight = 17.sp,
+                maxLines = if (e.kind == "text") 4 else 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text("发送", color = accent, fontSize = 10.sp)
+    }
+}
+
+/** 发剪贴板里选中的那一条：文本走 Sender.text，图片走 Sender.image，其余当文件。 */
+private fun sendClipEntry(ctx: Context, e: ClipEntry) {
+    Thread({
+        var ok = false
+        val msg = when (e.kind) {
+            "text" -> {
+                ok = Sender.text(ctx, e.text)
+                if (ok) BridgeState.markSent(e.text)
+                if (ok) "已发送到电脑" else "发送失败，已记在顶部红色条里"
+            }
+            "image" -> {
+                val bmp = e.uri?.let { decodeRefScaled(ctx, it.toString(), 2000) }
+                if (bmp == null) {
+                    ok = false
+                    "这张图片读不出来（可能授权已失效）"
+                } else {
+                    val png = bitmapToPng(bmp)
+                    val name = if (e.name.endsWith(".png", ignoreCase = true)) e.name
+                    else "剪贴板图片-${System.currentTimeMillis()}.png"
+                    ok = Sender.image(ctx, png, name)
+                    if (ok) {
+                        val dir = File(ctx.filesDir, "sent_images").apply { mkdirs() }
+                        val f = File(dir, "out_${System.currentTimeMillis()}.png")
+                        runCatching { f.writeBytes(png) }
+                        BridgeState.pushImage(f.absolutePath, bmp.width, bmp.height, outgoing = true)
+                    }
+                    if (ok) "已发送图片 ${bmp.width}×${bmp.height}"
+                    else "发送失败，已记在顶部红色条里"
+                }
+            }
+            else -> {
+                val ref = e.uri?.toString().orEmpty()
+                if (ref.isBlank()) {
+                    ok = false
+                    "这条没有可读的地址"
+                } else {
+                    ok = Sender.file(ctx, ref, e.name, e.size)
+                    if (ok) "已发送，等待电脑校验" else "发送失败，已记在顶部红色条里"
+                }
+            }
+        }
+        Handler(Looper.getMainLooper()).post { toast(ctx, msg) }
+    }, "send-clip-entry").start()
+}
 
 /** 从 content Uri 里取一个能当文件名的显示名。 */
 private fun queryName(ctx: Context, uri: android.net.Uri): String {
@@ -302,6 +457,8 @@ private fun ChannelScreen(
     var selected by remember { mutableStateOf<ClipItem?>(null) }
     // 图片预览是独立页面：和电脑页同一套做法，整页接管，返回键也回得去
     var preview by remember { mutableStateOf<ClipItem?>(null) }
+    // 长按「发送当前剪贴板」：把剪贴板里所有条目摊出来让用户挑一条发
+    var clipPicker by remember { mutableStateOf<List<ClipEntry>?>(null) }
 
     val connected = state == "connected"
     val accent = if (connected) Palette.teal else Color(0xFF8795A4)
@@ -471,7 +628,22 @@ private fun ChannelScreen(
         Spacer(Modifier.height(12.dp))
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlineAction("发送当前剪贴板", Palette.teal, Modifier.weight(1f)) {
+            OutlineAction(
+                "发送当前剪贴板",
+                Palette.teal,
+                Modifier.weight(1f),
+                onLongClick = {
+                    // 剪贴板里可能有多条（复制多段/多文件），长按摊开让用户挑
+                    val entries = readClipEntries(ctx)
+                    if (entries.isEmpty()) toast(ctx, "剪贴板为空")
+                    else if (entries.size == 1) {
+                        // 只有一条也开选择框：至少能看到完整内容再决定发不发
+                        clipPicker = entries
+                    } else {
+                        clipPicker = entries
+                    }
+                }
+            ) {
                 // 先文字，没文字再看是不是一张图（手机截图后直接「复制图片」很常见）
                 val text = readClipboard(ctx)
                 if (!text.isNullOrBlank()) {
@@ -591,6 +763,41 @@ private fun ChannelScreen(
             },
             dismissButton = {
                 TextButton(onClick = { selected = null }) {
+                    Text("关闭", color = Palette.dim)
+                }
+            }
+        )
+    }
+
+    clipPicker?.let { entries ->
+        AlertDialog(
+            onDismissRequest = { clipPicker = null },
+            containerColor = Palette.panel,
+            title = {
+                Text(
+                    "剪贴板 · 选一条发送（${entries.size} 条）",
+                    color = Palette.ink,
+                    fontSize = 14.sp
+                )
+            },
+            text = {
+                Column(
+                    Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    entries.forEachIndexed { idx, e ->
+                        ClipEntryRow(e) {
+                            clipPicker = null
+                            sendClipEntry(ctx, e)
+                        }
+                        if (idx != entries.lastIndex) Spacer(Modifier.height(8.dp))
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { clipPicker = null }) {
                     Text("关闭", color = Palette.dim)
                 }
             }
@@ -1012,18 +1219,24 @@ private fun TimelineRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OutlineAction(
     label: String,
     color: Color,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val base = modifier
+        .height(42.dp)
+        .border(1.dp, color, RoundedCornerShape(3.dp))
     Box(
-        modifier = modifier
-            .height(42.dp)
-            .border(1.dp, color, RoundedCornerShape(3.dp))
-            .clickable { onClick() },
+        modifier = (if (onLongClick != null) {
+            base.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        } else {
+            base.clickable { onClick() }
+        }),
         contentAlignment = Alignment.Center
     ) {
         Text(label, color = color, fontSize = 12.sp, letterSpacing = 0.6.sp)
