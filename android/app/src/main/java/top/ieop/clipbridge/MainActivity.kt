@@ -69,6 +69,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -632,16 +634,17 @@ private fun ChannelScreen(
                 "发送当前剪贴板",
                 Palette.teal,
                 Modifier.weight(1f),
+                hint = "长按选条目",
                 onLongClick = {
-                    // 剪贴板里可能有多条（复制多段/多文件），长按摊开让用户挑
-                    val entries = readClipEntries(ctx)
-                    if (entries.isEmpty()) toast(ctx, "剪贴板为空")
-                    else if (entries.size == 1) {
-                        // 只有一条也开选择框：至少能看到完整内容再决定发不发
-                        clipPicker = entries
-                    } else {
-                        clipPicker = entries
-                    }
+                    // 剪贴板里可能有多条（复制多段/多文件），长按摊开让用户挑。
+                    // 读取和 content provider 查询放后台线程，主线程绝不阻塞在 provider 上。
+                    Thread({
+                        val entries = runCatching { readClipEntries(ctx) }.getOrDefault(emptyList())
+                        Handler(Looper.getMainLooper()).post {
+                            if (entries.isEmpty()) toast(ctx, "剪贴板里没有可发送的内容")
+                            else clipPicker = entries
+                        }
+                    }, "read-clip-entries").start()
                 }
             ) {
                 // 先文字，没文字再看是不是一张图（手机截图后直接「复制图片」很常见）
@@ -1225,21 +1228,40 @@ private fun OutlineAction(
     label: String,
     color: Color,
     modifier: Modifier = Modifier,
+    hint: String? = null,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val base = modifier
-        .height(42.dp)
+        .height(if (hint != null) 46.dp else 42.dp)
         .border(1.dp, color, RoundedCornerShape(3.dp))
     Box(
         modifier = (if (onLongClick != null) {
-            base.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            base.combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    // 先震一下：长按有没有被识别，手上立刻有反馈
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                }
+            )
         } else {
             base.clickable { onClick() }
         }),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = color, fontSize = 12.sp, letterSpacing = 0.6.sp)
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(label, color = color, fontSize = 12.sp, letterSpacing = 0.6.sp)
+            if (hint != null) {
+                Text(
+                    hint,
+                    color = color.copy(alpha = 0.55f),
+                    fontSize = 8.sp,
+                    letterSpacing = 0.4.sp
+                )
+            }
+        }
     }
 }
 
@@ -1789,6 +1811,14 @@ private fun SettingsDialog(
                         fontSize = 10.sp
                     )
                 }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "构建 ${BuildConfig.BUILD_STAMP}",
+                    color = Palette.faint,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.8.sp
+                )
             }
         },
         confirmButton = {
