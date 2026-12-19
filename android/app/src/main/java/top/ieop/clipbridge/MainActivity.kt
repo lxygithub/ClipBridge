@@ -101,6 +101,20 @@ private data class ClipEntry(
     val size: Long = 0L
 )
 
+/** 选择框里的一组（当前剪贴板 / 历史记录）。 */
+private data class ClipPickGroup(val title: String, val entries: List<ClipEntry>)
+
+private fun ClipHistEntry.toClipEntry(): ClipEntry = when (kind) {
+    "text" -> ClipEntry(kind = "text", text = text)
+    "image" -> ClipEntry(kind = "image", uri = Uri.parse(path), name = name, size = size)
+    else -> ClipEntry(kind = "file", uri = Uri.parse(path), name = name, size = size)
+}
+
+private fun sameClip(a: ClipEntry, b: ClipEntry): Boolean {
+    if (a.kind != b.kind) return false
+    return if (a.kind == "text") a.text == b.text else a.name.isNotBlank() && a.name == b.name
+}
+
 /** 把剪贴板里所有条目读出来（不只看第 0 条）。顺序保持系统给的顺序。 */
 private fun readClipEntries(ctx: Context): List<ClipEntry> {
     val clip = runCatching {
@@ -441,6 +455,8 @@ private fun ChannelScreen(
     LaunchedEffect(Unit) {
         while (true) {
             withContext(Dispatchers.IO) {
+                // 只在主界面可见时记剪贴板历史：Android 10+ 后台读不到，也没必要读
+                if (SyncService.appVisible) runCatching { ClipHistory.poll(ctx) }
                 BridgeState.link.value = runCatching { Native.nativePathStatus() }.getOrDefault("")
                 val name = runCatching { Native.nativePeerName() }.getOrDefault("")
                 BridgeState.peerName.value = name
@@ -459,8 +475,8 @@ private fun ChannelScreen(
     var selected by remember { mutableStateOf<ClipItem?>(null) }
     // 图片预览是独立页面：和电脑页同一套做法，整页接管，返回键也回得去
     var preview by remember { mutableStateOf<ClipItem?>(null) }
-    // 长按「发送当前剪贴板」：把剪贴板里所有条目摊出来让用户挑一条发
-    var clipPicker by remember { mutableStateOf<List<ClipEntry>?>(null) }
+    // 长按「发送当前剪贴板」：当前剪贴板 + 本机记下的剪贴板历史，摊出来让用户挑一条发
+    var clipPicker by remember { mutableStateOf<List<ClipPickGroup>?>(null) }
 
     val connected = state == "connected"
     val accent = if (connected) Palette.teal else Color(0xFF8795A4)
@@ -636,13 +652,23 @@ private fun ChannelScreen(
                 Modifier.weight(1f),
                 hint = "长按选条目",
                 onLongClick = {
-                    // 剪贴板里可能有多条（复制多段/多文件），长按摊开让用户挑。
+                    // 当前剪贴板（系统只给最新这一条）+ ClipBridge 自己记的剪贴板历史。
                     // 读取和 content provider 查询放后台线程，主线程绝不阻塞在 provider 上。
                     Thread({
-                        val entries = runCatching { readClipEntries(ctx) }.getOrDefault(emptyList())
+                        runCatching { ClipHistory.poll(ctx) }
+                        val current = runCatching { readClipEntries(ctx) }.getOrDefault(emptyList())
+                        val history = ClipHistory.snapshot(ctx)
+                            .map { it.toClipEntry() }
+                            .filterNot { h -> current.any { c -> sameClip(c, h) } }
+                        val groups = buildList {
+                            if (current.isNotEmpty()) add(ClipPickGroup("当前剪贴板", current))
+                            if (history.isNotEmpty()) {
+                                add(ClipPickGroup("历史记录 · 本机记下 ${history.size} 条", history))
+                            }
+                        }
                         Handler(Looper.getMainLooper()).post {
-                            if (entries.isEmpty()) toast(ctx, "剪贴板里没有可发送的内容")
-                            else clipPicker = entries
+                            if (groups.isEmpty()) toast(ctx, "剪贴板里没有可发送的内容")
+                            else clipPicker = groups
                         }
                     }, "read-clip-entries").start()
                 }
@@ -772,13 +798,14 @@ private fun ChannelScreen(
         )
     }
 
-    clipPicker?.let { entries ->
+    clipPicker?.let { groups ->
+        val total = groups.sumOf { it.entries.size }
         AlertDialog(
             onDismissRequest = { clipPicker = null },
             containerColor = Palette.panel,
             title = {
                 Text(
-                    "剪贴板 · 选一条发送（${entries.size} 条）",
+                    "剪贴板 · 选一条发送（$total 条）",
                     color = Palette.ink,
                     fontSize = 14.sp
                 )
@@ -786,15 +813,25 @@ private fun ChannelScreen(
             text = {
                 Column(
                     Modifier
-                        .heightIn(max = 360.dp)
+                        .heightIn(max = 380.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
-                    entries.forEachIndexed { idx, e ->
-                        ClipEntryRow(e) {
-                            clipPicker = null
-                            sendClipEntry(ctx, e)
+                    groups.forEachIndexed { gi, g ->
+                        if (gi > 0) Spacer(Modifier.height(14.dp))
+                        Text(
+                            g.title,
+                            color = Palette.faint,
+                            fontSize = 9.sp,
+                            letterSpacing = 1.2.sp
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        g.entries.forEachIndexed { idx, e ->
+                            ClipEntryRow(e) {
+                                clipPicker = null
+                                sendClipEntry(ctx, e)
+                            }
+                            if (idx != g.entries.lastIndex) Spacer(Modifier.height(8.dp))
                         }
-                        if (idx != entries.lastIndex) Spacer(Modifier.height(8.dp))
                     }
                 }
             },
