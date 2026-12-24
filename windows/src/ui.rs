@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, LineTo, MoveToEx, Polygon,
-    GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, NULL_BRUSH, NULL_PEN, SetBkMode, SetTextColor, DT_CENTER,
+    GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, NULL_BRUSH, NULL_PEN, SetBkColor, SetBkMode, SetTextColor, DT_CENTER,
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     DT_RIGHT, DT_END_ELLIPSIS, BitBlt, SRCCOPY, SaveDC, RestoreDC, IntersectClipRect,
     DT_WORDBREAK, DT_NOPREFIX, DT_EXPANDTABS, DT_CALCRECT,
@@ -66,10 +66,15 @@ pub const BUILD_STAMP: &str = match option_env!("CLIPBRIDGE_BUILD") {
 const TRAY_UID: u32 = 1;
 const HOTKEY_ID: i32 = 1;
 
-// 版面：标题 0..56，两块热区 78..150，发送目标行 152..176，列表标题 200..222，条目从这里开始
-const LIST_TOP: i32 = 230;
+// 版面：标题 0..56，两块热区 78..150，发送目标行 152..176，搜索框 188..218，列表标题 234..256，条目从这里开始
+const LIST_TOP: i32 = 264;
 const PEER_TOP: i32 = 152;
 const PEER_H: i32 = 24;
+const SEARCH_TOP: i32 = 188;
+const SEARCH_H: i32 = 30;
+const IDC_SEARCH: usize = 1001;
+/// EM_SETCUEBANNER：Win32_UI_Controls 模块没开，直接写数值（Edit 控件的占位提示）
+const EM_SETCUEBANNER_V: u32 = 0x1501;
 const ROW_H: i32 = 46;
 const ROW_GAP: i32 = 6;
 const ROW_STRIDE: i32 = ROW_H + ROW_GAP;
@@ -111,6 +116,13 @@ static SMALL_FONT: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 fn bg_brush() -> HBRUSH {
     let raw = *BG_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(C_BG) as isize });
+    raw as *mut core::ffi::c_void
+}
+
+/// 搜索框 EDIT 控件的底色画刷（WM_CTLCOLOREDIT 里返回）
+static PANEL_BRUSH: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+fn panel_brush() -> HBRUSH {
+    let raw = *PANEL_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(C_PANEL) as isize });
     raw as *mut core::ffi::c_void
 }
 
@@ -264,6 +276,10 @@ pub struct App {
     self_id: Mutex<String>,
     /// 鼠标是否停在那枚「本机 ID」胶囊上
     id_hover: AtomicIsize,
+    /// 历史记录搜索框里的关键字（空 = 不筛选）
+    search: Mutex<String>,
+    /// 搜索框 EDIT 子窗口句柄
+    search_hwnd: AtomicIsize,
 }
 
 /// 预览中的图：已经缩到长边 ≤1600 的位图 + 原始尺寸，面板里再按窗口大小贴合。
@@ -329,6 +345,8 @@ impl App {
             fail_box: Mutex::new(None),
             self_id: Mutex::new(String::new()),
             id_hover: AtomicIsize::new(0),
+            search: Mutex::new(String::new()),
+            search_hwnd: AtomicIsize::new(0),
         }
     }
 
@@ -1066,6 +1084,29 @@ pub fn run(app: Arc<App>) -> Result<()> {
         SendMessageW(hist, WM_SETICON, 1, icon as LPARAM);
         SendMessageW(hist, WM_SETICON, 0, app_icon(16) as LPARAM);
 
+        // 搜索框用真正的 EDIT 子控件：中文输入法、光标、选择复制都能正常用；颜色靠 WM_CTLCOLOREDIT 调暗
+        let edit_cls = wide("EDIT");
+        let edit = CreateWindowExW(
+            0,
+            edit_cls.as_ptr(),
+            ptr::null(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            10,
+            10,
+            hist,
+            IDC_SEARCH as *mut core::ffi::c_void,
+            hinst,
+            ptr::null(),
+        );
+        if !edit.is_null() {
+            app.search_hwnd.store(edit as isize, Ordering::Relaxed);
+            SendMessageW(edit, WM_SETFONT, ui_font(), 1);
+            let cue = wide("搜索历史记录（正文 / 文件名）");
+            SendMessageW(edit, EM_SETCUEBANNER_V, 1, cue.as_ptr() as LPARAM);
+        }
+
         darken(hist);
         layout(hist);
         DragAcceptFiles(hist, 1);
@@ -1349,12 +1390,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_CTLCOLOREDIT => {
+            // EDIT 子控件（搜索框）的字色/底色跟着暗色主题走
+            if is_hist {
+                let hdc = wp as HDC;
+                SetBkColor(hdc, C_PANEL);
+                SetTextColor(hdc, C_INK);
+                return panel_brush() as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_COMMAND => {
             if app.is_null() {
                 return 0;
             }
             let id = (wp & 0xFFFF) as usize;
-            let _code = ((wp >> 16) & 0xFFFF) as u32;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            // 搜索框内容变了：更新筛选条件、回到顶部、重排列表
+            if is_hist
+                && id == IDC_SEARCH
+                && code == EN_CHANGE
+                && lp as HWND == (*app).search_hwnd.load(Ordering::Relaxed) as HWND
+            {
+                let text = search_text(lp as HWND);
+                *(*app).search.lock().unwrap() = text;
+                (*app).scroll.store(0, Ordering::Relaxed);
+                refresh_rows(&*app, hwnd);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            let _code = code;
             match id {
                 CMD_OPEN => show_history(&*app),
                 CMD_AUTOSTART => {
@@ -1686,7 +1751,36 @@ unsafe fn darken(hwnd: HWND) {
     }
 }
 
-/// 主窗口没有子控件，布局只负责夹住滚动位置并整窗重绘。
+/// 搜索框外框（自绘底 + 边框）。
+fn search_frame_rect(width: i32) -> RECT {
+    RECT {
+        left: 16,
+        top: SEARCH_TOP,
+        right: width - 16,
+        bottom: SEARCH_TOP + SEARCH_H,
+    }
+}
+
+/// 把 EDIT 子控件摆进搜索框外框里（窗口缩放时跟着变）。
+unsafe fn layout_search(hwnd: HWND, app: &App) {
+    let h = app.search_hwnd.load(Ordering::Relaxed) as HWND;
+    if h.is_null() {
+        return;
+    }
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let f = search_frame_rect(rc.right);
+    MoveWindow(
+        h,
+        f.left + 10,
+        f.top + 3,
+        (f.right - f.left - 20).max(60),
+        (f.bottom - f.top - 6).max(12),
+        1,
+    );
+}
+
+/// 布局：夹住滚动位置、摆好搜索框并整窗重绘。
 unsafe fn layout(hwnd: HWND) {
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
@@ -1694,10 +1788,22 @@ unsafe fn layout(hwnd: HWND) {
     if app.is_null() {
         return;
     }
+    layout_search(hwnd, &*app);
     let max_scroll = max_scroll_for(&*app, rc.right, rc.bottom);
     let scroll = (*app).scroll.load(Ordering::Relaxed).min(max_scroll as isize);
     (*app).scroll.store(scroll, Ordering::Relaxed);
     InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+/// 读搜索框当前文字（EN_CHANGE 时同步进 App.search）。
+unsafe fn search_text(h: HWND) -> String {
+    let len = GetWindowTextLengthW(h);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), len + 1);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 unsafe fn get_app(hwnd: HWND) -> *const App {
@@ -1987,9 +2093,14 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         );
     }
 
+    // 搜索框外框：真正的文字输入在下面的 EDIT 子控件里，这里只画暗色底和 1px 边框
+    let sf = search_frame_rect(w);
+    fill_round(hdc, sf, C_PANEL, C_BORDER, 6);
+
     // 列表标题（两页共用同一块列表区）
     let log_page = app.page() == 1;
     let count = app.rows.lock().unwrap().len();
+    let searching = !app.search.lock().unwrap().trim().is_empty();
     text_in(
         hdc,
         if log_page { "交换日志" } else { "全部条目" },
@@ -2003,7 +2114,9 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         C_FAINT,
         DT_SINGLELINE,
     );
-    let count_label = if log_page {
+    let count_label = if searching {
+        format!("命中 {count} 条")
+    } else if log_page {
         // 日志页顺手报构建戳：排查「改了没生效」时第一眼就能确认手上跑的是哪一版
         format!("共 {count} 条文本 · 构建 {BUILD_STAMP}")
     } else {
@@ -2049,7 +2162,9 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
     if rows.is_empty() {
         text_in(
             hdc,
-            if log_page {
+            if searching {
+                "没有匹配的条目"
+            } else if log_page {
                 "还没有日志"
             } else {
                 "还没有条目"
@@ -2064,19 +2179,21 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
             C_FAINT,
             DT_CENTER | DT_SINGLELINE,
         );
-        text_in(
-            hdc,
-            "点上方卡片挑文件、按 Ctrl+V 粘文本或图片，或手机上复制 / 发文件",
-            RECT {
-                left: 16,
-                top: LIST_TOP + 80,
-                right: w - 16,
-                bottom: LIST_TOP + 110,
-            },
-            small_font(),
-            C_FAINT,
-            DT_CENTER | DT_SINGLELINE,
-        );
+        if !searching {
+            text_in(
+                hdc,
+                "点上方卡片挑文件、按 Ctrl+V 粘文本或图片，或手机上复制 / 发文件",
+                RECT {
+                    left: 16,
+                    top: LIST_TOP + 80,
+                    right: w - 16,
+                    bottom: LIST_TOP + 110,
+                },
+                small_font(),
+                C_FAINT,
+                DT_CENTER | DT_SINGLELINE,
+            );
+        }
     } else {
         for (i, row) in rows.iter().enumerate().skip(scroll.max(0) as usize) {
             let r = row_rect(w, i as i32, scroll);
@@ -2852,6 +2969,20 @@ unsafe fn refresh_rows(app: &App, hwnd: HWND) -> bool {
         let fb = matches!(b.kind, RowKind::Failed { .. });
         fb.cmp(&fa).then(b.mtime.cmp(&a.mtime))
     });
+    // 搜索筛选：标题（文件名/首行）或文本全文包含关键字，忽略大小写；先筛后截断
+    let q = app.search.lock().unwrap().trim().to_lowercase();
+    if !q.is_empty() {
+        rows.retain(|r| {
+            if r.title.to_lowercase().contains(&q) {
+                return true;
+            }
+            if let RowKind::Text { text, .. } = &r.kind {
+                text.to_lowercase().contains(&q)
+            } else {
+                false
+            }
+        });
+    }
     rows.truncate(200);
     // 选中集合只保留还存在的行：条目被别人删了/自己发完移走了，选中项不能赖着不走
     {

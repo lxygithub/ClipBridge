@@ -50,6 +50,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -68,9 +69,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -477,6 +480,13 @@ private fun ChannelScreen(
     var preview by remember { mutableStateOf<ClipItem?>(null) }
     // 长按「发送当前剪贴板」：当前剪贴板 + 本机记下的剪贴板历史，摊出来让用户挑一条发
     var clipPicker by remember { mutableStateOf<List<ClipPickGroup>?>(null) }
+    // 历史记录搜索关键字（空 = 全部显示）
+    var search by remember { mutableStateOf("") }
+    val query = search.trim()
+    val shownItems = remember(items, query) {
+        if (query.isEmpty()) items
+        else items.filter { it.text.contains(query, ignoreCase = true) }
+    }
 
     val connected = state == "connected"
     val accent = if (connected) Palette.teal else Color(0xFF8795A4)
@@ -566,11 +576,51 @@ private fun ChannelScreen(
             FailedEntryRow(count = failed.size, onClick = onOpenFailed)
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
+        // 搜索历史记录：按正文 / 文件名筛选，忽略大小写
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .background(Palette.panel, RoundedCornerShape(4.dp))
+                .border(1.dp, Palette.border, RoundedCornerShape(4.dp))
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BasicTextField(
+                value = search,
+                onValueChange = { search = it },
+                singleLine = true,
+                textStyle = TextStyle(color = Palette.ink, fontSize = 12.sp),
+                cursorBrush = SolidColor(Palette.teal),
+                modifier = Modifier.weight(1f),
+                decorationBox = { inner ->
+                    if (search.isEmpty()) {
+                        Text("搜索历史记录…", color = Palette.faint, fontSize = 12.sp)
+                    }
+                    inner()
+                }
+            )
+            if (search.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clickable { search = "" }
+                        .padding(start = 8.dp, top = 6.dp, bottom = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("清除", color = Palette.dim, fontSize = 10.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
         Row {
             Text("时间 · 方向 · 内容", color = Palette.faint, fontSize = 9.sp, letterSpacing = 1.4.sp)
             Spacer(Modifier.weight(1f))
-            Text("共 ${items.size} 条", color = Palette.faint, fontSize = 9.sp)
+            Text(
+                if (query.isEmpty()) "共 ${items.size} 条" else "命中 ${shownItems.size} / 共 ${items.size} 条",
+                color = Palette.faint,
+                fontSize = 9.sp
+            )
         }
         Spacer(Modifier.height(4.dp))
 
@@ -594,9 +644,17 @@ private fun ChannelScreen(
                         lineHeight = 22.sp
                     )
                 }
+            } else if (shownItems.isEmpty()) {
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
+                    Text(
+                        "没有匹配「$query」的条目",
+                        color = Palette.faint,
+                        fontSize = 12.sp
+                    )
+                }
             } else {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                    items(items, key = { "${it.peer}-${it.seq}-${it.ts}" }) { item ->
+                    items(shownItems, key = { "${it.peer}-${it.seq}-${it.ts}" }) { item ->
                         TimelineRow(
                             item = item,
                             peer = pcName,

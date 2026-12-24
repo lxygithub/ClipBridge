@@ -22,9 +22,12 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.ClipBridge">
 
+        <!-- singleTask：通知栏、桌面图标、快捷方式反复点进来都复用同一个实例，
+             不然每点一次通知就会在栈上再叠一个 MainActivity（返回要按好几下，页面状态也会重来） -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
