@@ -73,8 +73,10 @@ const PEER_H: i32 = 24;
 const SEARCH_TOP: i32 = 188;
 const SEARCH_H: i32 = 30;
 const IDC_SEARCH: usize = 1001;
-/// EM_SETCUEBANNER：Win32_UI_Controls 模块没开，直接写数值（Edit 控件的占位提示）
-const EM_SETCUEBANNER_V: u32 = 0x1501;
+/// 搜索框空着时的占位提示（自绘：没开 comctl32 v6，EM_SETCUEBANNER 不生效）
+const SEARCH_PLACEHOLDER: &str = "搜索历史记录（正文 / 文件名）";
+/// 搜索框 EDIT 子控件原来的窗口过程（子类化用）
+static EDIT_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 const ROW_H: i32 = 46;
 const ROW_GAP: i32 = 6;
 const ROW_STRIDE: i32 = ROW_H + ROW_GAP;
@@ -1103,8 +1105,9 @@ pub fn run(app: Arc<App>) -> Result<()> {
         if !edit.is_null() {
             app.search_hwnd.store(edit as isize, Ordering::Relaxed);
             SendMessageW(edit, WM_SETFONT, ui_font(), 1);
-            let cue = wide("搜索历史记录（正文 / 文件名）");
-            SendMessageW(edit, EM_SETCUEBANNER_V, 1, cue.as_ptr() as LPARAM);
+            // 子类化：内容为空时在 WM_PAINT 之后补画占位提示
+            let prev = SetWindowLongPtrW(edit, GWLP_WNDPROC, search_edit_proc as *const () as isize);
+            EDIT_ORIG_PROC.store(prev, Ordering::Relaxed);
         }
 
         darken(hist);
@@ -1417,6 +1420,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (*app).scroll.store(0, Ordering::Relaxed);
                 refresh_rows(&*app, hwnd);
                 InvalidateRect(hwnd, ptr::null(), 0);
+                // 搜索框自己也要重画：从有字变空时要补回占位提示
+                InvalidateRect((*app).search_hwnd.load(Ordering::Relaxed) as HWND, ptr::null(), 1);
                 return 0;
             }
             let _code = code;
@@ -1793,6 +1798,39 @@ unsafe fn layout(hwnd: HWND) {
     let scroll = (*app).scroll.load(Ordering::Relaxed).min(max_scroll as isize);
     (*app).scroll.store(scroll, Ordering::Relaxed);
     InvalidateRect(hwnd, ptr::null(), 0);
+}
+
+/// 搜索框 EDIT 的子类过程：原过程画完文字后，若内容为空再叠一行暗色占位提示。
+unsafe extern "system" fn search_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let orig: WNDPROC = std::mem::transmute(EDIT_ORIG_PROC.load(Ordering::Relaxed));
+    let res = CallWindowProcW(orig, hwnd, msg, wp, lp);
+    if msg == WM_PAINT && GetWindowTextLengthW(hwnd) == 0 {
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let old = SelectObject(hdc, ui_font() as *mut core::ffi::c_void);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, C_FAINT);
+            let w = wide(SEARCH_PLACEHOLDER);
+            let mut r = RECT {
+                left: rc.left + 2,
+                top: rc.top,
+                right: rc.right - 2,
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                hdc,
+                w.as_ptr(),
+                -1,
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+    res
 }
 
 /// 读搜索框当前文字（EN_CHANGE 时同步进 App.search）。
