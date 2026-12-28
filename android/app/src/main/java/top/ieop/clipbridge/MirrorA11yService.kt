@@ -35,8 +35,15 @@ class MirrorA11yService : AccessibilityService() {
         super.onDestroy()
     }
 
+    @Volatile private var lastPkg = ""
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 只做注入，不订阅界面变化事件（订阅全量内容变化会拖慢手机本身，投屏低延迟也不需要它）
+        // 只记录前台包名（统计上报用，方便排查「手机屏幕上到底是什么/操作是否生效」），不读内容
+        val ev = event ?: return
+        if (ev.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val p = ev.packageName?.toString()
+            if (!p.isNullOrEmpty()) lastPkg = p
+        }
     }
 
     override fun onInterrupt() {}
@@ -71,7 +78,8 @@ class MirrorA11yService : AccessibilityService() {
         fun statsJson(): String {
             val svc = instance ?: return "\"a11y\":\"off\""
             return "\"a11y\":\"d${svc.stDownOk}/${svc.stDownFail} m${svc.stMoveOk}/${svc.stMoveFail}" +
-                " e${svc.stEndOk}/${svc.stEndFail} fb${svc.stFallback} t${svc.stTap} s${svc.stSwipe}\""
+                " e${svc.stEndOk}/${svc.stEndFail} fb${svc.stFallback} t${svc.stTap} s${svc.stSwipe}\"" +
+                ",\"pkg\":\"${svc.lastPkg}\""
         }
     }
 

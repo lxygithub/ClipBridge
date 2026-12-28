@@ -34,12 +34,12 @@ import java.util.concurrent.TimeUnit
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    // 长边 1600 @30fps：20fps 在手机上滚动/动画明显一顿一顿（看着像卡），提到 30fps；
-    // 分辨率/码率仍克制（不再用之前 1920/6Mbps 那档），关键帧 5 秒 + 按需请求，控制发热。
+    // 参考 scrcpy 的取向：屏幕在动就按显示节奏出帧（60fps）、给足码率，不靠降帧率/丢帧省资源。
+    // 720x1600 是 16 的倍数，60fps 下硬件编码器负载可控。
     private const val MAX_LONG_SIDE = 1600
-    private const val FRAME_RATE = 30
-    private const val BITRATE = 4_500_000
-    // 发送队列最多攒几帧（30fps 下 12 帧 = 400ms）：只用来吸收网络/调度抖动
+    private const val FRAME_RATE = 60
+    private const val BITRATE = 6_000_000
+    // 发送队列最多攒几帧（60fps 下 12 帧 = 200ms）：只用来吸收网络/调度抖动
     private const val SEND_QUEUE_FRAMES = 12
 
     private class OutFrame(val data: ByteArray, val key: Boolean)
@@ -105,8 +105,8 @@ object MirrorProjection {
                 // 实时优先级；desired encoder latency=0 帧（设备支持时输出不攒帧）
                 runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
-                // 周期关键帧 2 秒：队列溢出/积压后即使按需请求关键帧不被编码器支持，也最多等 2 秒就能重新对齐
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                // 周期关键帧 3 秒：异常丢帧后最多等 3 秒也能重新对齐（正常情况下不触发丢帧逻辑）
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR

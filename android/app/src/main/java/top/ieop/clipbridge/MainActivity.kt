@@ -344,6 +344,9 @@ class MainActivity : ComponentActivity() {
             if (res.resultCode == RESULT_OK && data != null) {
                 SyncService.startMirror(this, res.resultCode, data)
                 toast(this, "已开始投屏到电脑")
+                // 授权后把 ClipBridge 退到后台，手机回到桌面/原页面：
+                // 否则被投的只是 ClipBridge 自己的静态界面，电脑上怎么点都几乎没画面变化，看起来就像「卡死」
+                runCatching { moveTaskToBack(true) }
             } else {
                 toast(this, "未允许录屏，投屏已取消")
             }

@@ -58,6 +58,8 @@ const TIMER_MIRROR_DRAG: usize = 3;
 /// 诊断计数：PC 发出的键鼠事件总数 / 实际贴到窗口的投屏帧数（每 3s 随日志输出差值）
 pub static INPUT_SENT: AtomicU64 = AtomicU64::new(0);
 pub static UI_BLITS: AtomicU64 = AtomicU64::new(0);
+/// 最早一条「已发出但还没等到下一帧」的输入事件时间戳（epoch ms，0=无）；解码线程据此统计输入→画面延迟
+pub static PENDING_INPUT_AT: AtomicU64 = AtomicU64::new(0);
 
 const CMD_OPEN: usize = 2001;
 const CMD_AUTOSTART: usize = 2003;
@@ -1111,6 +1113,11 @@ impl App {
         let tx = self.sender.lock().unwrap().clone();
         if let Some(tx) = tx {
             INPUT_SENT.fetch_add(1, Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = PENDING_INPUT_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
             let _ = tx.send(Outgoing::Input(json.to_string()));
         }
     }
@@ -1483,7 +1490,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             } else if wp == TIMER_MIRROR_DRAG {
-                // 拖动节拍（25ms ≈ 40Hz）：采样当前光标位置，位置变了或每 120ms 保活发一条 move。
+                // 拖动节拍（20ms ≈ 50Hz）：采样当前光标位置，位置变了或每 120ms 保活发一条 move。
                 // 不跟鼠标回报率同步发（高 DPI 鼠标回报率可达 500Hz，会把手机无障碍手势通道刷爆）。
                 let active = (*app).mirror_down.lock().unwrap().is_some();
                 if (*app).page() == 2 && (*app).mirror_state() == 2 && active {
@@ -1667,7 +1674,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 之后的 move 持续续手势、松开再发 up——不再等松开才补一个 tap/drag。
                     *(*app).mirror_down.lock().unwrap() = Some(MirrorDrag { sent: pt, at: Instant::now() });
                     SetCapture(hwnd);
-                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 25, None);
+                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 20, None);
                     (*app).send_input(&mirror_json_xy("down", &vid, pt));
                 }
             }

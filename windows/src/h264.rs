@@ -386,6 +386,7 @@ fn nv12_to_bgra_scaled(
     let src_ptr = data.as_ptr();
     let out_ptr = out.as_mut_ptr();
     let src_w32 = src_w as u32;
+    // 预先算好每个输出列覆盖的源列 span，内层循环不再做整数除法
     for y in 0..dh {
         let y0 = y * src_h / dh;
         let mut y1 = ((y + 1) * src_h + dh - 1) / dh;
@@ -422,7 +423,7 @@ fn nv12_to_bgra_scaled(
                 let yv = if cnt == 1 {
                     sum as i32
                 } else {
-                    ((sum * (65536 / cnt) + 32768) >> 16) as i32
+                    ((sum * inv_count(cnt) + 32768) >> 16) as i32
                 };
                 let cx = ((((x0 + x1) / 2).min(src_w32 - 1)) / 2) as usize * 2;
                 write_bgra(dst_row, x, yv, uv_ptr, cx);
@@ -430,6 +431,28 @@ fn nv12_to_bgra_scaled(
         }
     }
     Some((src_w as u32, src_h as u32, dw as u32, dh as u32))
+}
+
+/// 1/cnt 的 16.16 定点倒数表（cnt 为单像素覆盖的源像素数，缩小倍数不大时 ≤ 256）。
+/// 原来内层每个输出像素都做一次 `65536 / cnt` 整数除法（~20+ cycles），这是转色耗时的主要来源之一。
+const fn make_recip() -> [u32; 257] {
+    let mut t = [0u32; 257];
+    let mut i = 1usize;
+    while i <= 256 {
+        t[i] = (65536u32 + (i as u32) / 2) / (i as u32);
+        i += 1;
+    }
+    t
+}
+static RECIP: [u32; 257] = make_recip();
+
+#[inline(always)]
+fn inv_count(cnt: u32) -> u32 {
+    if (cnt as usize) < RECIP.len() {
+        RECIP[cnt as usize]
+    } else {
+        65536 / cnt
+    }
 }
 
 #[inline(always)]

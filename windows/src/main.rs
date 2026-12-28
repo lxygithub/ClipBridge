@@ -1149,6 +1149,8 @@ async fn handle_conn(
                             let mut stat_bytes = 0u64;
                             let mut stat_in = ui::INPUT_SENT.load(std::sync::atomic::Ordering::Relaxed);
                             let mut stat_blit = ui::UI_BLITS.load(std::sync::atomic::Ordering::Relaxed);
+                            let mut stat_lat_sum = 0u64;
+                            let mut stat_lat_n = 0u64;
                             let request_key = |last: &mut Option<std::time::Instant>| {
                                 let now = std::time::Instant::now();
                                 let due = last
@@ -1180,8 +1182,8 @@ async fn handle_conn(
                                             continue;
                                         }
                                     }
-                                } else if batch.len() > 8 {
-                                    // 积压超过 8 帧（30fps 下 >260ms）：丢旧帧，从最近关键帧重新对齐
+                                } else if batch.len() > 24 {
+                                    // 积压超过 24 帧（60fps 下 >400ms）：才丢旧帧并重新对齐（正常不会触发）
                                     stat_drops += batch.len() as u64;
                                     match batch.iter().rposition(|p| h264::is_keyframe(p)) {
                                         Some(pos) => start = pos,
@@ -1202,21 +1204,43 @@ async fn handle_conn(
                                         cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         stat_frames += 1;
                                         app_dec.mirror_frame(sw, sh, fw, fh, px);
+                                        // 输入→画面延迟：从最早一条未响应输入到这一帧解码完成
+                                        let pend = ui::PENDING_INPUT_AT.swap(0, std::sync::atomic::Ordering::Relaxed);
+                                        if pend > 0 {
+                                            let now = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_millis() as u64)
+                                                .unwrap_or(0);
+                                            if now >= pend {
+                                                let d = now - pend;
+                                                // 超过 1.5s 的视为「这次点击本身没引起界面变化」，不计入响应延迟
+                                                if d <= 1500 {
+                                                    stat_lat_sum += d;
+                                                    stat_lat_n += 1;
+                                                }
+                                            }
+                                        }
                                     });
                                 }
-                                // 每 3 秒打一行：解码帧率/关键帧数/收包量/发出的键鼠事件/UI 贴图次数/积压丢帧
+                                // 每 3 秒打一行：解码帧率/关键帧数/收包量/发出的键鼠事件/UI 贴图次数/积压丢帧/输入→首帧延迟
                                 if stat_t.elapsed() >= std::time::Duration::from_secs(3) {
                                     let secs = stat_t.elapsed().as_secs_f32();
                                     let in_now = ui::INPUT_SENT.load(std::sync::atomic::Ordering::Relaxed);
                                     let blit_now = ui::UI_BLITS.load(std::sync::atomic::Ordering::Relaxed);
+                                    let lat = if stat_lat_n > 0 {
+                                        format!("{}ms/{}", stat_lat_sum / stat_lat_n, stat_lat_n)
+                                    } else {
+                                        "-".to_string()
+                                    };
                                     eprintln!(
-                                        "[mirror] {:.1} fps kf={} recv={}KB in={} blit={} qdrop={} (batch={})",
+                                        "[mirror] {:.1} fps kf={} recv={}KB in={} blit={} qdrop={} inlat={} (batch={})",
                                         stat_frames as f32 / secs.max(0.001),
                                         stat_kf,
                                         stat_bytes / 1024,
                                         in_now.saturating_sub(stat_in),
                                         blit_now.saturating_sub(stat_blit),
                                         stat_drops,
+                                        lat,
                                         batch.len()
                                     );
                                     stat_t = std::time::Instant::now();
@@ -1226,6 +1250,8 @@ async fn handle_conn(
                                     stat_bytes = 0;
                                     stat_in = in_now;
                                     stat_blit = blit_now;
+                                    stat_lat_sum = 0;
+                                    stat_lat_n = 0;
                                 }
                             }
                         });
