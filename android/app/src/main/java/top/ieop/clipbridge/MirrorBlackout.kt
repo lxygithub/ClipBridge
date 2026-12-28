@@ -75,13 +75,16 @@ object MirrorBlackout {
                     }
                     wm.addView(v, lp)
 
-                    // 底部很小的可触摸「点亮」入口（只占文字大小区域，不挡全屏键鼠注入）
+                    // 底部整条可点的「点亮屏幕」唤醒条：之前只有一个小文字可点，太难点中，
+                    // 用户点黑屏其它位置都没反应。主黑幕保持 NOT_TOUCHABLE（否则被采进投屏流），
+                    // 只让底部这条（高 56dp）接收点击；可触摸窗口会被采进投屏流，所以做成不显眼的窄条。
+                    val density = app.resources.displayMetrics.density
                     val wv = TextView(app).apply {
                         text = "轻点此处点亮屏幕"
-                        setTextColor(0x55FFFFFF)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTextColor(0xCCFFFFFF)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                         gravity = Gravity.CENTER
-                        setPadding(36, 18, 36, 18)
+                        setPadding(0, 0, 0, 0)
                         setBackgroundColor(Color.TRANSPARENT)
                         isClickable = true
                         setOnClickListener { wakeFromUser(app) }
@@ -92,11 +95,11 @@ object MirrorBlackout {
                         flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        width = WindowManager.LayoutParams.WRAP_CONTENT
-                        height = WindowManager.LayoutParams.WRAP_CONTENT
+                        width = WindowManager.LayoutParams.MATCH_PARENT
+                        height = (56 * density).toInt()
                         gravity = Gravity.BOTTOM or Gravity.START
-                        x = 28
-                        y = 120
+                        x = 0
+                        y = 0
                     }
                     runCatching { wm.addView(wv, wlp) }
 
@@ -114,6 +117,13 @@ object MirrorBlackout {
         if (Looper.myLooper() == Looper.getMainLooper()) return run()
         main.post { run() }
         return true
+    }
+
+    /** 用户按电源键点亮屏幕后自动撤黑幕（SyncService 收到 ACTION_SCREEN_ON 时调用）。 */
+    fun wakeFromScreenOn(ctx: Context?) {
+        if (!showing) return
+        val app = ctx?.applicationContext ?: view?.context?.applicationContext ?: return
+        main.post { wakeFromUser(app) }
     }
 
     /** 用户在手机黑屏状态下点底部「点亮」：撤黑幕并同步通知电脑。 */

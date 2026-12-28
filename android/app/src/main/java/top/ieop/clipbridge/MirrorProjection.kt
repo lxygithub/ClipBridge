@@ -24,9 +24,11 @@ import android.view.Surface
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    private const val MAX_LONG_SIDE = 1920
-    private const val FRAME_RATE = 30
-    private const val BITRATE = 6_000_000
+    // 长边 1600（1080x2400 → 720x1600，均为 16 倍数）@20fps：硬件编码器持续满帧 30fps 编码
+    // 会让手机明显发热，降一档分辨率/帧率/码率并拉长关键帧间隔，肉眼看仍清晰且不卡。
+    private const val MAX_LONG_SIDE = 1600
+    private const val FRAME_RATE = 20
+    private const val BITRATE = 3_500_000
 
     private val lock = Any()
     @Volatile private var running = false
@@ -75,7 +77,10 @@ object MirrorProjection {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                // 限制进入编码器的帧率（API 29+），避免 VirtualDisplay 按屏幕刷新率推帧导致编码器空转发热
+                runCatching { setInteger("max-fps-to-encoder", FRAME_RATE) }
+                // 关键帧别每秒一次（每次 I 帧码率尖峰、发热明显），5 秒一次；PC 端积压时也能从关键帧恢复
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR

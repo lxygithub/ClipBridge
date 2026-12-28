@@ -9,8 +9,10 @@ import android.os.Handler
 import android.os.Looper
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -48,6 +50,17 @@ class SyncService : Service(), BridgeListener {
 
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
+    /** 黑屏中用户按电源键点亮屏幕：收到亮屏广播就自动撤黑幕并通知电脑 */
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                if (MirrorBlackout.isShowing()) MirrorBlackout.wakeFromScreenOn(this@SyncService)
+            }
+        }
+    }
+    private var screenReceiverRegistered = false
+
     override fun onCreate() {
         super.onCreate()
         Notifier.ensureChannels(this)
@@ -57,6 +70,13 @@ class SyncService : Service(), BridgeListener {
         FailedSends.attach(this)
         watchNetwork()
         watchHealth()
+        runCatching {
+            registerReceiver(screenOnReceiver, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            })
+            screenReceiverRegistered = true
+        }
     }
 
     /**
@@ -482,6 +502,10 @@ class SyncService : Service(), BridgeListener {
         netCallback = null
         watchdog?.interrupt()
         watchdog = null
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOnReceiver) }
+            screenReceiverRegistered = false
+        }
         MirrorProjection.stop(this)
         Native.nativeStop()
         started = false
