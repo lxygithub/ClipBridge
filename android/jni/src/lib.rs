@@ -331,6 +331,17 @@ impl Session {
         );
     }
 
+    /// 电脑端解码积压/丢帧后要求手机立刻编一个关键帧（重新对齐，不用干等 5 秒周期关键帧）。
+    fn notify_mirror_keyframe(&self) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.call_method(self.cb.as_obj(), "onMirrorKeyframe", "()V", &[]);
+    }
+
     fn persist_acked(&self, seq: u64) {
         self.acked.store(seq, Ordering::Relaxed);
         let _ = std::fs::write(self.dir.join("last_seq"), seq.to_string());
@@ -709,9 +720,22 @@ async fn pump_conn(sess: Arc<Session>, conn: Connection) {
         LAST_ALIVE.store(now_ms(), Ordering::SeqCst);
         let sess = Arc::clone(&sess);
         tokio::spawn(async move {
+          // 电脑 → 手机的控制流是常驻的：键鼠事件/关键帧请求会持续写在同一帧流上，
+          // 读完一帧不能就 finish（否则电脑每次键鼠都得新开一条流，多一个 RTT 延迟）。
+          loop {
             let Ok(Some((ty, payload))) = protocol::read_frame(&mut recv).await else {
                 return;
             };
+            // 可重复到达的帧：处理完继续等下一条
+            if ty == protocol::MSG_INPUT {
+                let body = String::from_utf8_lossy(&payload).to_string();
+                sess.notify_input(&body);
+                continue;
+            }
+            if ty == protocol::MSG_MIRROR_KEYFRAME {
+                sess.notify_mirror_keyframe();
+                continue;
+            }
             match ty {
                 protocol::MSG_HELLO => {
                     // "v1|<seq>|<device_name>"：电脑连上来后发的自我介绍，UI 用来显示设备名
@@ -937,6 +961,9 @@ async fn pump_conn(sess: Arc<Session>, conn: Connection) {
                 }
                 other => eprintln!("[jni] unsupported frame {other:#04x}"),
             }
+            // 单次控制消息（HELLO/文件等）处理完就结束这条流
+            break;
+          }
         });
     }
 

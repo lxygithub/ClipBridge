@@ -9,13 +9,13 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * 手机 → 电脑的投屏：MediaProjection → VirtualDisplay 直接渲染到 MediaCodec 输入 Surface
@@ -23,6 +23,14 @@ import android.view.Surface
  *
  * 首帧前把 MediaCodec 输出的 SPS/PPS（csd）拼在第一帧关键帧前面，
  * 电脑端据此初始化 Media Foundation H.264 解码器。
+ *
+ * 低延迟要点：
+ * - 编码器**常开**，不再做「静止自动挂起 + 低频探测」：挂起判定（P 帧字节数）稍有不慎就会把
+ *   打字/小范围变化当成静止，表现为操作后几百毫秒才出帧；每次恢复还要等关键帧，交互明显发粘。
+ *   静止画面本身 P 帧很小、码率极低，20fps 常开的发热可以接受。
+ * - 帧的**网络写**放在独立发送线程 + 有界队列里：写流阻塞/抖动不会卡住 MediaCodec 回调线程
+ *   （否则编码器输出缓冲释放不及时，整条管线都会停顿）。队列满时清空旧帧并向编码器要一个
+ *   关键帧（PC 端也能按需发来关键帧请求），保证延迟不累积。
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
@@ -31,12 +39,10 @@ object MirrorProjection {
     private const val MAX_LONG_SIDE = 1600
     private const val FRAME_RATE = 20
     private const val BITRATE = 3_500_000
-    // 画面静止判定：P 帧（帧间差分）小于该字节数视为「画面没变」；
-    // 连续 IDLE_MS 没变化就暂停编码器，只每 PROBE_MS 探测一帧，避免静止画面空转发热。
-    private const val STATIC_FRAME_BYTES = 900
-    private const val IDLE_MS = 1500L
-    private const val PROBE_MS = 600L
-    private const val TICK_MS = 140L
+    // 发送队列最多攒几帧（20fps 下 4 帧 = 200ms）：超过说明链路已经跟不上，宁可丢帧要关键帧也不积压
+    private const val SEND_QUEUE_FRAMES = 4
+
+    private class OutFrame(val data: ByteArray, val key: Boolean)
 
     private val lock = Any()
     @Volatile private var running = false
@@ -46,7 +52,7 @@ object MirrorProjection {
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
-    private var handler: Handler? = null
+    @Volatile private var handler: Handler? = null
     private var outW = 0
     private var outH = 0
     private var sentStart = false
@@ -54,11 +60,12 @@ object MirrorProjection {
     @Volatile private var configBytes: ByteArray? = null
     private var appCtx: Context? = null
 
-    // 以下状态只在编码器回调线程（cbHandler）里读写
-    private var lastActiveAt = 0L
-    private var suspended = false
-    private var probing = false
-    private var probeStartAt = 0L
+    // 发送线程 + 有界队列（只在编码器回调线程 cbHandler 里入队，stopLocked 里清空/停止）
+    private var sendQueue: ArrayBlockingQueue<OutFrame>? = null
+    @Volatile private var sendRunning = false
+    private var senderThread: Thread? = null
+    // 队列溢出后进入「丢到下一个关键帧」状态：只在 cbHandler 线程读写
+    private var dropping = false
 
     val isRunning: Boolean get() = running
 
@@ -93,7 +100,7 @@ object MirrorProjection {
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
                 // 限制进入编码器的帧率（API 29+），避免 VirtualDisplay 按屏幕刷新率推帧导致编码器空转发热
                 runCatching { setInteger("max-fps-to-encoder", FRAME_RATE) }
-                // 关键帧别每秒一次（每次 I 帧码率尖峰、发热明显），5 秒一次；PC 端积压时也能从关键帧恢复
+                // 关键帧按周期 5 秒一次（每次 I 帧码率尖峰、发热明显）；交互/积压时按需请求关键帧，不依赖这个周期
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
@@ -111,6 +118,7 @@ object MirrorProjection {
 
             val ht = HandlerThread("clipbridge-mirror").apply { start() }
             val cbHandler = Handler(ht.looper)
+            val queue = ArrayBlockingQueue<OutFrame>(SEND_QUEUE_FRAMES)
             val cb = object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
                     // Surface 输入模式不需要手动填输入缓冲
@@ -147,22 +155,6 @@ object MirrorProjection {
                     }
                     if (!running) return
                     if (data.isEmpty()) return
-                    val now = SystemClock.uptimeMillis()
-                    val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                    if (probing) {
-                        // 探测帧：画面变了（帧明显变大）→ 恢复全速；仍是极小的差分帧 → 立刻重新挂起
-                        if (data.size > STATIC_FRAME_BYTES) {
-                            lastActiveAt = now
-                            probing = false
-                        } else {
-                            probing = false
-                            if (suspendEncoder(codec, true)) {
-                                suspended = true
-                            }
-                        }
-                    } else if (isKey || data.size > STATIC_FRAME_BYTES) {
-                        lastActiveAt = now
-                    }
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                         configBytes = data
                         return
@@ -185,9 +177,24 @@ object MirrorProjection {
                             sentConfig = true
                         }
                     }
-                    if (!Native.nativeSendMirrorFrame(out)) {
-                        Log.w(TAG, "mirror frame write failed, stop")
-                        postStop(ctx)
+                    // 发送队列积压（网络抖动/带宽不够）：丢掉排队旧帧，之后的 P 帧也先不送，
+                    // 立刻向编码器要一个关键帧，让电脑端从关键帧重新对齐，延迟不会越积越长。
+                    if (dropping) {
+                        if (!key) return
+                        dropping = false
+                        queue.clear()
+                    }
+                    if (!queue.offer(OutFrame(out, key))) {
+                        queue.clear()
+                        if (key) {
+                            // 关键帧本身不能丢：没有它后面的 P 帧都解不了
+                            queue.offer(OutFrame(out, true))
+                            dropping = false
+                        } else {
+                            dropping = true
+                            // 在编解码回调线程里不直接调 setParameters，post 回本线程队列下一轮再调，避免和回调重入
+                            cbHandler.post { if (running) requestSyncFrame(codec) }
+                        }
                     }
                 }
 
@@ -220,26 +227,9 @@ object MirrorProjection {
             }
             runCatching { mp.registerCallback(mpCb, cbHandler) }
 
-            val display = runCatching {
-                mp.createVirtualDisplay(
-                    "ClipBridgeMirror", w, h, dm.densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surface, null, cbHandler
-                )
-            }.getOrNull()
-            if (display == null) {
-                runCatching { enc.stop() }
-                runCatching { enc.release() }
-                runCatching { surface.release() }
-                runCatching { mp.stop() }
-                ht.quitSafely()
-                Log.w(TAG, "createVirtualDisplay failed")
-                return
-            }
-
+            // 先置 running 再建 VirtualDisplay：首帧回调可能来得很快，别让最早的关键帧被 !running 丢掉
             projection = mp
             callback = mpCb
-            vd = display
             encoder = enc
             inputSurface = surface
             thread = ht
@@ -249,77 +239,68 @@ object MirrorProjection {
             sentStart = false
             sentConfig = false
             configBytes = null
+            dropping = false
             running = true
-            lastActiveAt = SystemClock.uptimeMillis()
-            suspended = false
-            probing = false
-            probeStartAt = 0L
             BridgeState.mirrorRunning.value = true
-            // 静止自动省电：持续 IDLE_MS 没看到「有变化」的帧就挂起编码器，之后每 PROBE_MS 恢复探测一帧；
-            // 画面一变（或电脑发来键鼠操作）立即恢复 20fps，静止时编码器几乎不干活、也不往电脑发帧。
-            cbHandler.post(object : Runnable {
-                override fun run() {
-                    if (!running || encoder !== enc) return
-                    val now = SystemClock.uptimeMillis()
-                    if (probing && now - probeStartAt > 600L) probing = false
-                    if (now - lastActiveAt > IDLE_MS) {
-                        if (!suspended && !probing) {
-                            if (suspendEncoder(enc, true)) {
-                                suspended = true
-                            }
-                        } else if (suspended && now - probeStartAt >= PROBE_MS) {
-                            probeStartAt = now
-                            if (suspendEncoder(enc, false)) {
-                                suspended = false
-                                probing = true
-                            }
-                        }
-                    } else if (suspended) {
-                        if (suspendEncoder(enc, false)) {
-                            suspended = false
-                            probing = false
+
+            val display = runCatching {
+                mp.createVirtualDisplay(
+                    "ClipBridgeMirror", w, h, dm.densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    surface, null, cbHandler
+                )
+            }.getOrNull()
+            if (display == null) {
+                Log.w(TAG, "createVirtualDisplay failed")
+                stopLocked()
+                BridgeState.mirrorRunning.value = false
+                runCatching { mp.stop() }
+                return
+            }
+            vd = display
+
+            // 独立发送线程：JNI 写 iroh 流可能阻塞（弱网/抖动），不能拖住编码器回调线程
+            sendQueue = queue
+            sendRunning = true
+            val appCtxForStop = appCtx
+            val st = Thread({
+                try {
+                    while (sendRunning) {
+                        val f = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                        if (!sendRunning || !running) break
+                        if (!Native.nativeSendMirrorFrame(f.data)) {
+                            Log.w(TAG, "mirror frame write failed, stop")
+                            postStop(appCtxForStop)
+                            break
                         }
                     }
-                    cbHandler.postDelayed(this, TICK_MS)
+                } catch (_: InterruptedException) {
+                    // stopLocked 主动中断：正常退出
                 }
-            })
+            }, "clipbridge-mirror-tx")
+            st.isDaemon = true
+            st.start()
+            senderThread = st
             Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 hw")
         }
     }
 
-    private fun suspendEncoder(codec: MediaCodec, on: Boolean): Boolean = runCatching {
-        codec.setParameters(Bundle().apply {
-            putInt(MediaCodec.PARAMETER_KEY_SUSPEND, if (on) 1 else 0)
-        })
-    }.isSuccess
+    private fun requestSyncFrame(codec: MediaCodec) {
+        runCatching {
+            codec.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            })
+        }
+    }
 
-    /** 电脑发来键鼠操作：立刻唤醒编码器全速出帧（静止挂起时最多 0.6s 才探测到变化，交互不能等）。 */
-    fun noteRemoteInput() = wakeEncoder()
-
-    /** 手机本机有界面变化（无障碍事件）：同样立即唤醒，避免手机上滑动后要等探测周期。 */
-    fun noteScreenActivity() = wakeEncoder()
-
-    private var wakePosted = false
-    private fun wakeEncoder() {
+    /** 电脑端发现积压/需要重新对齐时发来：立刻让编码器出一个关键帧（不等 5 秒周期）。 */
+    fun requestKeyFrame() {
         val h = handler ?: return
         if (!running) return
-        if (wakePosted) return
-        wakePosted = true
         h.post {
-            wakePosted = false
             if (!running) return@post
-            lastActiveAt = SystemClock.uptimeMillis()
-            probing = false
-            if (suspended) {
-                val codec = encoder ?: return@post
-                if (suspendEncoder(codec, false)) suspended = false
-                // 唤醒后立刻要一帧完整关键帧，PC 端不用等下一个 5 秒关键帧周期
-                runCatching {
-                    codec.setParameters(Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                    })
-                }
-            }
+            val codec = encoder ?: return@post
+            requestSyncFrame(codec)
         }
     }
 
@@ -350,6 +331,11 @@ object MirrorProjection {
         running = false
         BridgeState.mirrorRunning.value = false
         BridgeState.mirrorBlackout.value = false
+        sendRunning = false
+        sendQueue?.clear()
+        sendQueue = null
+        senderThread?.interrupt()
+        senderThread = null
         val enc = encoder; encoder = null
         runCatching { vd?.release() }; vd = null
         runCatching { enc?.stop() }
@@ -367,7 +353,6 @@ object MirrorProjection {
         sentStart = false
         sentConfig = false
         configBytes = null
-        suspended = false
-        probing = false
+        dropping = false
     }
 }

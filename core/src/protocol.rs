@@ -31,6 +31,8 @@ pub const MSG_MIRROR_START: u8 = 0x32;
 pub const MSG_MIRROR_FRAME: u8 = 0x33;
 /// 手机 → 电脑：投屏结束（用户主动停、或系统收回录屏权限）。
 pub const MSG_MIRROR_END: u8 = 0x34;
+/// 电脑 → 手机：要求编码器立刻出一个关键帧（解码端丢帧/积压后重新对齐，不用等 5 秒周期关键帧）。
+pub const MSG_MIRROR_KEYFRAME: u8 = 0x35;
 /// 电脑 → 手机：键鼠事件，payload 为 JSON（坐标已归一化到 0..1）。
 pub const MSG_INPUT: u8 = 0x40;
 /// 电脑 → 手机：切换手机伪熄屏黑幕，payload "1" 开 / "0" 关。

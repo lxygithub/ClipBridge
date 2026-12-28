@@ -304,10 +304,8 @@ pub struct App {
     /// UI 侧当前投屏画面区像素尺寸：解码线程按它把帧缩放到正好显示大小，UI 直接 1:1 BitBlt
     mirror_target_w: std::sync::atomic::AtomicU32,
     mirror_target_h: std::sync::atomic::AtomicU32,
-    /// 是否已有一条待处理的投屏重绘消息（合并 30fps 帧通知，避免消息队列被刷爆导致鼠标键盘无响应）
+    /// 是否已有一条待处理的投屏重绘消息（合并帧通知，避免消息队列被刷爆导致鼠标键盘无响应）
     mirror_notify_pending: std::sync::atomic::AtomicBool,
-    /// 上一次通知 UI 重绘的时间（毫秒时间戳），用来把重绘限速到约 20fps，给输入消息留余量
-    mirror_last_notify_ms: std::sync::atomic::AtomicU64,
 }
 
 /// 一帧手机投屏：解码后的 BGRA 像素（w×h×4，自上而下，DIB 原生字节序）。
@@ -401,7 +399,6 @@ impl App {
             mirror_target_w: std::sync::atomic::AtomicU32::new(0),
             mirror_target_h: std::sync::atomic::AtomicU32::new(0),
             mirror_notify_pending: std::sync::atomic::AtomicBool::new(false),
-            mirror_last_notify_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1024,6 +1021,13 @@ impl App {
         self.mirror_target_h.store(h, Ordering::Relaxed);
     }
 
+    pub fn mirror_target_size(&self) -> (u32, u32) {
+        (
+            self.mirror_target_w.load(Ordering::Relaxed),
+            self.mirror_target_h.load(Ordering::Relaxed),
+        )
+    }
+
     /// 请求手机开始投屏（发送通道不在或手机没连时返回 false）。
     pub fn mirror_request(&self) -> bool {
         let tx = self.sender.lock().unwrap().clone();
@@ -1110,95 +1114,98 @@ impl App {
         }
     }
 
-    /// 手机投屏流开始了（网络线程调用）。
-    pub fn mirror_started(&self) {
+    /// 手机投屏流开始了（网络线程调用）。`src_w/src_h` 是协商的原始画面尺寸，只用于决定显示区域宽高比。
+    pub fn mirror_started(&self, src_w: u32, src_h: u32) {
         self.mirror_state.store(2, Ordering::Relaxed);
         *self.mirror_gain.lock().unwrap() = 1.0;
-        *self.mirror_src.lock().unwrap() = (0, 0);
+        *self.mirror_src.lock().unwrap() = (src_w, src_h);
         self.clear_mirror_frame();
         self.notify_mirror_ui();
     }
 
-    /// 新的一帧解码完成（网络线程调用）：只有仍在投屏状态才收。
+    /// 新的一帧解码完成（解码线程调用）：只有仍在投屏状态才收。
+    ///
+    /// 解码线程已把帧缩放到 UI 显示尺寸（w×h），这里只把像素拷进复用的帧槽（不重新分配），
+    /// 再通知 UI 线程 1:1 BitBlt 贴图。
     ///
     /// 手机开「手机黑屏」时，部分 ROM（HyperOS 等）会把遮罩或系统 dim 层一起采进画面，
     /// 导致电脑端整体偏暗；这里在开启黑屏期间按画面亮度自动做增益补偿（上限 10 倍、平滑过渡），
     /// 黑屏一关就恢复原样，不影响正常投屏画质。
-    pub fn mirror_frame(&self, mut w: u32, mut h: u32, mut rgba: Vec<u8>) {
+    pub fn mirror_frame(&self, src_w: u32, src_h: u32, w: u32, h: u32, px: &[u8]) {
         if self.mirror_state() != 2 {
             return;
         }
         {
             let mut src = self.mirror_src.lock().unwrap();
-            if *src != (w, h) {
-                *src = (w, h);
+            if *src != (src_w, src_h) {
+                *src = (src_w, src_h);
             }
         }
-        // 解码线程里直接缩到 UI 显示尺寸：UI 线程只需 1:1 BitBlt，不再每次 HALFTONE 大图缩放
-        let tw = self.mirror_target_w.load(Ordering::Relaxed);
-        let th = self.mirror_target_h.load(Ordering::Relaxed);
-        if tw >= 32 && th >= 32 && (tw < w || th < h) {
-            if let Some(small) = downscale_bgra(&rgba, w as usize, h as usize, tw as usize, th as usize) {
-                rgba = small;
-                w = tw;
-                h = th;
-            }
+        let n = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if n == 0 || px.len() < n {
+            return;
         }
+        let px = &px[..n];
         if self.mirror_blackout.load(Ordering::Relaxed) == 0 {
             *self.mirror_gain.lock().unwrap() = 1.0;
+            let mut slot = self.mirror_frame.lock().unwrap();
+            match slot.as_mut() {
+                Some(f) if f.w == w && f.h == h && f.pixels.len() == n => {
+                    f.pixels.copy_from_slice(px)
+                }
+                _ => *slot = Some(MirrorFrame { w, h, pixels: px.to_vec() }),
+            }
+            self.mirror_ver.fetch_add(1, Ordering::Relaxed);
         } else {
-            let n = (w as usize).saturating_mul(h as usize);
-            if n > 0 && rgba.len() >= n * 4 {
-                // 抽样统计亮度直方图，取 98 分位估计画面亮部水平
-                let step = (n / 4000).max(1);
-                let mut hist = [0u32; 64];
-                let mut i = 0usize;
-                while i < n {
-                    let p = &rgba[i * 4..i * 4 + 3];
-                    let l = ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as usize;
-                    hist[((l * 63) / 255).min(63)] += 1;
-                    i += step;
+            // 抽样统计亮度直方图，取 98 分位估计画面亮部水平
+            let count = w as usize * h as usize;
+            let step = (count / 4000).max(1);
+            let mut hist = [0u32; 64];
+            let mut i = 0usize;
+            while i < count {
+                let p = &px[i * 4..i * 4 + 3];
+                let l = ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as usize;
+                hist[((l * 63) / 255).min(63)] += 1;
+                i += step;
+            }
+            let total: u32 = hist.iter().sum();
+            let mut acc = 0u32;
+            let mut bucket = 63usize;
+            for (b, cnt) in hist.iter().enumerate() {
+                acc += *cnt;
+                if (acc as f32) >= total as f32 * 0.98 {
+                    bucket = b;
+                    break;
                 }
-                let total: u32 = hist.iter().sum();
-                let mut acc = 0u32;
-                let mut bucket = 63usize;
-                for (b, cnt) in hist.iter().enumerate() {
-                    acc += *cnt;
-                    if (acc as f32) >= total as f32 * 0.98 {
-                        bucket = b;
-                        break;
-                    }
-                }
-                let level = (bucket as f32 + 1.0) * 255.0 / 64.0;
-                let desired = (205.0 / level.max(1.0)).clamp(1.0, 10.0);
+            }
+            let level = (bucket as f32 + 1.0) * 255.0 / 64.0;
+            let desired = (205.0 / level.max(1.0)).clamp(1.0, 10.0);
+            let gain = {
                 let mut g = self.mirror_gain.lock().unwrap();
                 *g = *g * 0.72 + desired * 0.28;
-                let gain = *g;
-                if gain > 1.03 {
-                    let g = gain;
-                    for px in rgba.chunks_exact_mut(4) {
-                        for c in &mut px[..3] {
-                            let v = (*c as f32 * g + 0.5) as u32;
-                            *c = v.min(255) as u8;
-                        }
+                *g
+            };
+            let mut slot = self.mirror_frame.lock().unwrap();
+            if !matches!(slot.as_ref(), Some(f) if f.w == w && f.h == h && f.pixels.len() == n) {
+                *slot = Some(MirrorFrame { w, h, pixels: vec![0u8; n] });
+            }
+            let f = slot.as_mut().unwrap();
+            f.pixels.copy_from_slice(px);
+            if gain > 1.03 {
+                for p in f.pixels.chunks_exact_mut(4) {
+                    for c in &mut p[..3] {
+                        let v = (*c as f32 * gain + 0.5) as u32;
+                        *c = v.min(255) as u8;
                     }
                 }
             }
+            self.mirror_ver.fetch_add(1, Ordering::Relaxed);
         }
-        self.mirror_ver.fetch_add(1, Ordering::Relaxed);
-        *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, pixels: rgba });
-        // 后台（文件/日志页）时只更新最新帧不刷 UI，避免干扰文件操作；回到投屏页时自然显示最新帧
+        // 后台（文件/日志页）时只更新最新帧不刷 UI，避免干扰文件操作；回到投屏页时自然显示最新帧。
+        // 通知本身由 mirror_notify_pending 合并，UI 处理时总取最新一帧，这里不需要再限速
+        // （限速反而会在两帧间隔略小于阈值时白丢一帧，20fps 看起来一顿一顿的）。
         if self.page() == 2 {
-            // 重绘限速 ~20fps：解码仍 30fps 取最新帧，但 UI 线程不会一直占满，点击/打字即时响应
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let last = self.mirror_last_notify_ms.load(Ordering::Relaxed);
-            if now.saturating_sub(last) >= 45 {
-                self.mirror_last_notify_ms.store(now, Ordering::Relaxed);
-                self.notify_mirror_ui();
-            }
+            self.notify_mirror_ui();
         }
     }
 
@@ -1472,6 +1479,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_MIRROR => {
             if is_hist {
                 (*app).mirror_notify_pending.store(false, Ordering::Release);
+                // 投屏页：直接 1:1 BitBlt 最新一帧到画面上，不重画整窗（省掉整窗文字/图形绘制和
+                // 每帧新建整窗兼容位图的开销，输入消息也能及时处理）。尺寸没对齐/没帧时退回整窗重绘。
+                if (*app).page() == 2 && (*app).mirror_state() == 2 && paint_mirror_frame(hwnd, &*app) {
+                    return 0;
+                }
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
@@ -2163,43 +2175,6 @@ fn mirror_chip_rect(width: i32) -> RECT {
 
 /// 投屏页内容区（标题行以下到底部）。
 /// BGRA 区域平均缩放（解码线程用）：把整帧缩到 UI 显示尺寸，比 HALFTONE StretchBlt 快一个量级。
-fn downscale_bgra(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Option<Vec<u8>> {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
-        return None;
-    }
-    let mut out = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let y0 = y * sh / dh;
-        let y1 = (((y + 1) * sh + dh - 1) / dh).min(sh).max(y0 + 1);
-        for x in 0..dw {
-            let x0 = x * sw / dw;
-            let x1 = (((x + 1) * sw + dw - 1) / dw).min(sw).max(x0 + 1);
-            let mut b = 0u32;
-            let mut g = 0u32;
-            let mut r = 0u32;
-            let mut n = 0u32;
-            for sy in y0..y1 {
-                let row = sy * sw * 4;
-                for sx in x0..x1 {
-                    let p = row + sx * 4;
-                    b += src[p] as u32;
-                    g += src[p + 1] as u32;
-                    r += src[p + 2] as u32;
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                let d = (y * dw + x) * 4;
-                out[d] = (b / n) as u8;
-                out[d + 1] = (g / n) as u8;
-                out[d + 2] = (r / n) as u8;
-                out[d + 3] = 255;
-            }
-        }
-    }
-    Some(out)
-}
-
 fn mirror_area(width: i32, height: i32) -> RECT {
     RECT {
         left: 16,
@@ -3004,6 +2979,64 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
     }
 }
 
+/// 把最新一帧同步进 DIB 缓存（仅 UI 线程调用）：同尺寸帧原地覆盖像素，尺寸变了才重建位图。
+/// 返回投屏画面区矩形（也顺手把显示尺寸告诉解码线程，后续帧直接缩放到这个大小）。
+unsafe fn mirror_sync_dib(app: &App, w: i32, h: i32) -> RECT {
+    let vid = mirror_video_rect(app, w, h);
+    app.set_mirror_target(
+        (vid.right - vid.left).max(0) as u32,
+        (vid.bottom - vid.top).max(0) as u32,
+    );
+    let ver = app.mirror_ver.load(Ordering::Relaxed);
+    let frame = app.mirror_frame.lock().unwrap();
+    if let Some(f) = frame.as_ref() {
+        let mut cache = app.mirror_dib.lock().unwrap();
+        let stale = match cache.as_ref() {
+            Some((v, d)) => *v != ver || d.w != f.w as i32 || d.h != f.h as i32,
+            None => true,
+        };
+        if stale {
+            if let Some((_, old)) = cache.take() {
+                old.destroy();
+            }
+            if let Some(dib) = clipimg::dib_from_bgra(f.w, f.h, &f.pixels) {
+                *cache = Some((ver, dib));
+            }
+        } else if let Some((v, dib)) = cache.as_mut() {
+            if clipimg::update_dib_bgra(dib, &f.pixels) {
+                *v = ver;
+            }
+        }
+    }
+    vid
+}
+
+/// 投屏帧到达时只把画面区 1:1 贴到窗口上（不整窗重绘）。返回 false 表示需要走整窗重绘兜底。
+unsafe fn paint_mirror_frame(hwnd: HWND, app: &App) -> bool {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let vid = mirror_sync_dib(app, rc.right, rc.bottom);
+    let vw = vid.right - vid.left;
+    let vh = vid.bottom - vid.top;
+    if vw <= 0 || vh <= 0 {
+        return false;
+    }
+    let cache = app.mirror_dib.lock().unwrap();
+    let Some((_, dib)) = cache.as_ref() else {
+        return false;
+    };
+    if dib.w != vw || dib.h != vh {
+        return false;
+    }
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return false;
+    }
+    clipimg::blit_thumb_at(hdc, dib, vid.left, vid.top);
+    ReleaseDC(hwnd, hdc);
+    true
+}
+
 /// 图片预览：大图铺满面板、等比贴合；底部「复制」「打开目录」「关闭」。
 /// 投屏页：空闲时给说明 + 「开始投屏」；等授权时提示去手机点通知；投屏中画画面并接收键鼠。
 unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
@@ -3013,35 +3046,7 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
     let btn = mirror_btn_rect(w, h);
 
     if state == 2 {
-        let vid = mirror_video_rect(app, w, h);
-        app.set_mirror_target(
-            (vid.right - vid.left).max(0) as u32,
-            (vid.bottom - vid.top).max(0) as u32,
-        );
-        // 画面：同尺寸帧原地覆盖 DIB 像素（零分配/不重建位图），尺寸变了才重建
-        let ver = app.mirror_ver.load(Ordering::Relaxed);
-        {
-            let frame = app.mirror_frame.lock().unwrap();
-            if let Some(f) = frame.as_ref() {
-                let mut cache = app.mirror_dib.lock().unwrap();
-                let stale = match cache.as_ref() {
-                    Some((v, d)) => *v != ver || d.w != f.w as i32 || d.h != f.h as i32,
-                    None => true,
-                };
-                if stale {
-                    if let Some((_, old)) = cache.take() {
-                        old.destroy();
-                    }
-                    if let Some(dib) = clipimg::dib_from_bgra(f.w, f.h, &f.pixels) {
-                        *cache = Some((ver, dib));
-                    }
-                } else if let Some((v, dib)) = cache.as_mut() {
-                    if clipimg::update_dib_bgra(dib, &f.pixels) {
-                        *v = ver;
-                    }
-                }
-            }
-        }
+        let vid = mirror_sync_dib(app, w, h);
         let cache = app.mirror_dib.lock().unwrap();
         if let Some((_, dib)) = cache.as_ref() {
             if dib.w == vid.right - vid.left && dib.h == vid.bottom - vid.top {

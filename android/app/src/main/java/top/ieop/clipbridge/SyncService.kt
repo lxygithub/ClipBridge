@@ -434,8 +434,11 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onMirrorInput(json: String) {
-        MirrorProjection.noteRemoteInput()
         MirrorA11yService.handleInput(json)
+    }
+
+    override fun onMirrorKeyframe() {
+        MirrorProjection.requestKeyFrame()
     }
 
     /** 电脑投屏页点了「手机黑屏 / 点亮屏幕」。 */

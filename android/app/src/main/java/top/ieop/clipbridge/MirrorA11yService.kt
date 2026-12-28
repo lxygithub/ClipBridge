@@ -36,14 +36,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 只用来感应「手机本机界面在变化」：唤醒静止挂起的投屏编码器，不记录内容
-        val ev = event ?: return
-        if (ev.packageName == packageName) return
-        when (ev.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> MirrorProjection.noteScreenActivity()
-        }
+        // 只做注入，不订阅界面变化事件（订阅全量内容变化会拖慢手机本身，投屏低延迟也不需要它）
     }
 
     override fun onInterrupt() {}
@@ -126,7 +119,7 @@ class MirrorA11yService : AccessibilityService() {
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
-        dispatchRemote(g, durationMs)
+        dispatchRemote(g)
     }
 
     private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
@@ -137,12 +130,42 @@ class MirrorA11yService : AccessibilityService() {
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
-        dispatchRemote(g, durationMs)
+        dispatchRemote(g)
+    }
+
+    // 手势串行队列：无障碍服务同一时刻只能派发一个手势，连续点按/滚轮时后面的会被系统拒掉。
+    // 排队按顺序派发（上一个完成/取消后立刻发下一个），快速操作不丢事件也不互相打断。
+    private val gestureQueue = ArrayDeque<GestureDescription>()
+    private var gestureBusy = false
+    private val gestureCb = object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription?) {
+            pumpGesture()
+        }
+
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+            pumpGesture()
+        }
     }
 
     /** 黑幕是全屏 NOT_TOUCHABLE 的，手势直接注入即可，不再需要切换悬浮窗标志。 */
-    private fun dispatchRemote(g: GestureDescription, durationMs: Long) {
-        runCatching { dispatchGesture(g, null, null) }
+    private fun dispatchRemote(g: GestureDescription) {
+        if (gestureQueue.size >= 24) return
+        gestureQueue.addLast(g)
+        if (!gestureBusy) pumpGesture()
+    }
+
+    private fun pumpGesture() {
+        val next = gestureQueue.removeFirstOrNull()
+        if (next == null) {
+            gestureBusy = false
+            return
+        }
+        gestureBusy = true
+        val ok = runCatching { dispatchGesture(next, gestureCb, main) }.getOrDefault(false)
+        if (!ok) {
+            gestureBusy = false
+            pumpGesture()
+        }
     }
 
     /** 当前有焦点的输入框；没有就看焦点节点的可编辑子节点。 */

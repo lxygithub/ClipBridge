@@ -295,6 +295,47 @@ type Outgoing = Arc<Mutex<HashMap<String, Arc<transfer::TransferFlags>>>>;
 /// 现在统一由 `handle_conn` 收帧，按 id 投递给正在等的发送方。
 type Completions = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<transfer::Complete>>>>;
 
+/// 电脑 → 手机的常驻控制流：每台在线手机一条长连接 bi 流，键鼠事件和「要关键帧」都写在这上面。
+///
+/// 以前每条键鼠事件都 `open_bi()` 新开一条 QUIC 流、写完再 finish：建流 + 首包要额外吃一个
+/// RTT，打字/快速点按还会并发开一堆短流，操作延迟明显发粘。改成一台手机复用一条流。
+#[derive(Default)]
+struct InputHub {
+    streams: AsyncMutex<HashMap<String, iroh::endpoint::SendStream>>,
+}
+
+/// 往某台手机的常驻控制流写一帧（没流就开一条；写失败/超时就丢掉旧流，下次重建）。
+async fn write_control(hub: &InputHub, conn: &Connection, ty: u8, payload: &[u8]) -> bool {
+    let key = conn.remote_id().to_string();
+    for attempt in 0..2 {
+        {
+            let mut guard = hub.streams.lock().await;
+            if !guard.contains_key(&key) {
+                match conn.open_bi().await {
+                    Ok((send, _recv)) => {
+                        guard.insert(key.clone(), send);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            let send = guard.get_mut(&key).unwrap();
+            let res = tokio::time::timeout(
+                Duration::from_millis(800),
+                protocol::write_frame(send, ty, payload),
+            )
+            .await;
+            if matches!(res, Ok(Ok(()))) {
+                return true;
+            }
+            guard.remove(&key);
+        }
+        if attempt == 1 {
+            break;
+        }
+    }
+    false
+}
+
 /// push_file 中途取消/出错时把 completions 里的槽位收回来，避免表里堆垃圾。
 struct CompletionSlot<'a> {
     map: &'a Completions,
@@ -570,6 +611,7 @@ async fn serve_net(
     // ui 侧通过 App::send_text / send_image 把内容送进来，和真正的广播逻辑共用一条通道。
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ui::Outgoing>();
     app.set_sender(tx.clone());
+    let hub: Arc<InputHub> = Arc::new(InputHub::default());
 
     // 链路状态：每 2 秒看一眼选中路径，算出「直连 / 中继 + RTT」喂给标题栏那枚徽标。
     // 打洞成功时 iroh 会新增一条 IP 路径并切过去，relay 退成兜底，所以看 is_selected()。
@@ -619,19 +661,26 @@ async fn serve_net(
         let store = Arc::clone(&store);
         let peers = Arc::clone(&peers);
         let app = Arc::clone(&app);
+        let hub = Arc::clone(&hub);
         tokio::spawn(async move {
             // 图片不进 store（store 是文本库），seq 只是给手机端显示个编号
             let mut img_seq = store.last_seq();
             while let Some(msg) = rx.recv().await {
                 let (seq, text, image) = match msg {
+                    ui::Outgoing::Input(s) => {
+                        // 键鼠/关键帧请求走常驻控制流，按到达顺序逐条写（不再每条开一条新流）
+                        let conns = target_conns(&peers, &app).await;
+                        for conn in conns {
+                            write_control(&hub, &conn, protocol::MSG_INPUT, s.as_bytes()).await;
+                        }
+                        continue;
+                    }
                     ui::Outgoing::MirrorReq
                     | ui::Outgoing::MirrorStop
-                    | ui::Outgoing::Input(_)
                     | ui::Outgoing::Blackout(_) => {
                         let (ty, payload): (u8, Vec<u8>) = match msg {
                             ui::Outgoing::MirrorReq => (protocol::MSG_MIRROR_REQ, Vec::new()),
                             ui::Outgoing::MirrorStop => (protocol::MSG_MIRROR_STOP, Vec::new()),
-                            ui::Outgoing::Input(s) => (protocol::MSG_INPUT, s.into_bytes()),
                             ui::Outgoing::Blackout(on) => {
                                 (protocol::MSG_BLACKOUT, if on { b"1".to_vec() } else { b"0".to_vec() })
                             }
@@ -716,6 +765,7 @@ async fn serve_net(
         let completions = Arc::clone(&completions);
         let app_h = Arc::clone(&app);
     let ep_for_peer = ep.clone();
+        let hub = Arc::clone(&hub);
         tokio::spawn(async move {
             let Ok(accepting) = incoming.accept() else { return };
             let Ok(conn) = accepting.await else { return };
@@ -803,7 +853,7 @@ async fn serve_net(
             });
             let tail = conn.clone();
             if let Err(err) =
-                handle_conn(conn, id.to_string(), store, pending, outgoing, completions, inbox, app_h).await
+                handle_conn(conn, id.to_string(), store, pending, outgoing, completions, inbox, app_h, hub).await
             {
                 eprintln!("[conn] {err:#}");
             }
@@ -838,6 +888,7 @@ async fn handle_conn(
     completions: Completions,
     inbox: PathBuf,
     app: Arc<ui::App>,
+    hub: Arc<InputHub>,
 ) -> Result<()> {
     loop {
         let (mut send, mut recv) = match conn.accept_bi().await {
@@ -852,6 +903,7 @@ async fn handle_conn(
         let inbox = inbox.clone();
         let app = Arc::clone(&app);
         let peer_id = peer_id.clone();
+        let hub = Arc::clone(&hub);
         tokio::spawn(async move {
             let Ok(Some((ty, payload))) = protocol::read_frame(&mut recv).await else {
                 return;
@@ -1060,11 +1112,11 @@ async fn handle_conn(
                     let codec = it.next().unwrap_or("jpg");
                     let is_h264 = codec == "h264";
                     println!("[mirror] start {w}x{h} {codec}");
-                    app.mirror_started();
+                    app.mirror_started(w, h);
                     let t0 = std::time::Instant::now();
                     let mut frames = 0u64;
                     // H.264 解码放在独立线程：Media Foundation 的 COM 对象不要求 Send，
-                    // 也能把解码与 tokio/网络读帧解耦（帧永远丢弃旧的，不积压）。
+                    // 也能把解码与 tokio/网络读帧解耦（解码线程只保留最新一批，不积压）。
                     let mut dec_tx: Option<std::sync::mpsc::Sender<Vec<u8>>> = None;
                     let mut dec_handle: Option<std::thread::JoinHandle<()>> = None;
                     let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1072,6 +1124,9 @@ async fn handle_conn(
                         let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                         let app_dec = app.clone();
                         let cnt = decoded.clone();
+                        let hub_dec = Arc::clone(&hub);
+                        let conn_dec = conn2.clone();
+                        let rt_dec = tokio::runtime::Handle::current();
                         let jh = std::thread::spawn(move || {
                             let mut dec = match h264::Decoder::new(w, h) {
                                 Ok(d) => d,
@@ -1080,13 +1135,61 @@ async fn handle_conn(
                                     return;
                                 }
                             };
-                            // 按序解码每一帧：千万不要「积压就丢到下一个关键帧」——
-                            // 关键帧间隔 5 秒，一旦触发会整屏冻结几秒（表现为操作卡顿到无法使用）。
-                            // 解码线程已按显示尺寸预缩放，正常都能跟上 20fps。
-                            while let Ok(payload) = rx.recv() {
-                                for (fw, fh, rgba) in dec.decode(&payload) {
-                                    cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    app_dec.mirror_frame(fw, fh, rgba);
+                            // 低延迟策略：正常情况下按序逐帧解码（不丢帧）。
+                            // 一旦队列里攒出积压（弱链路/一次卡顿后的突发），按序追只会让延迟越积越长
+                            // ——键鼠像慢动作。此时直接跳到最近的关键帧；没有关键帧就整批丢掉并立刻
+                            // 让手机编一个关键帧（PARAMETER_KEY_REQUEST_SYNC_FRAME，几十毫秒就有），
+                            // 不再干等 5 秒的周期关键帧（那样会整屏冻结几秒）。
+                            let mut drop_until_key = false;
+                            let mut last_key_req: Option<std::time::Instant> = None;
+                            let request_key = |last: &mut Option<std::time::Instant>| {
+                                let now = std::time::Instant::now();
+                                let due = last
+                                    .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(300))
+                                    .unwrap_or(true);
+                                if due {
+                                    *last = Some(now);
+                                    let hub = Arc::clone(&hub_dec);
+                                    let conn = conn_dec.clone();
+                                    rt_dec.spawn(async move {
+                                        write_control(&hub, &conn, protocol::MSG_MIRROR_KEYFRAME, b"").await;
+                                    });
+                                }
+                            };
+                            while let Ok(first) = rx.recv() {
+                                let mut batch = vec![first];
+                                while let Ok(more) = rx.try_recv() {
+                                    batch.push(more);
+                                }
+                                let mut start = 0usize;
+                                if drop_until_key {
+                                    match batch.iter().position(|p| h264::is_keyframe(p)) {
+                                        Some(pos) => {
+                                            start = pos;
+                                            drop_until_key = false;
+                                        }
+                                        None => {
+                                            request_key(&mut last_key_req);
+                                            continue;
+                                        }
+                                    }
+                                } else if batch.len() > 4 {
+                                    // 积压超过 4 帧（20fps 下 >200ms）：丢旧帧，从最近关键帧重新对齐
+                                    match batch.iter().rposition(|p| h264::is_keyframe(p)) {
+                                        Some(pos) => start = pos,
+                                        None => {
+                                            drop_until_key = true;
+                                            request_key(&mut last_key_req);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                for payload in &batch[start..] {
+                                    let (tw, th) = app_dec.mirror_target_size();
+                                    dec.decode_scaled(payload, tw, th, |sw, sh, fw, fh, px| {
+                                        cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        app_dec.mirror_frame(sw, sh, fw, fh, px);
+                                    });
                                 }
                             }
                         });
@@ -1114,7 +1217,7 @@ async fn handle_conn(
                                         for p in px.chunks_exact_mut(4) {
                                             p.swap(0, 2);
                                         }
-                                        app.mirror_frame(bmp.w, bmp.h, px);
+                                        app.mirror_frame(bmp.w, bmp.h, bmp.w, bmp.h, &px);
                                     }
                                 }
                             }

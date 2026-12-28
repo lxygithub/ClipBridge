@@ -113,6 +113,9 @@ interface BridgeListener {
     /** 电脑键鼠事件（JSON）：left/tap/drag 归一化坐标、scroll、key、text。 */
     fun onMirrorInput(json: String) {}
 
+    /** 电脑端需要重新对齐画面（解码积压/丢帧后）：让编码器立刻出一个关键帧。 */
+    fun onMirrorKeyframe() {}
+
     /** 电脑投屏页切换「手机黑屏 / 点亮屏幕」。 */
     fun onMirrorBlackout(on: Boolean) {}
 }
