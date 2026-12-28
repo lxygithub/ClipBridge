@@ -17,6 +17,7 @@ object Notifier {
     const val CH_TEXT = "clip_text"
     const val CH_FILE = "clip_file"
     const val CH_SERVICE = "service_alive"
+    const val CH_MIRROR = "mirror_running"
     const val FG_ID = 1
     const val FILE_ID = 2
 
@@ -34,6 +35,12 @@ object Notifier {
         nm.createNotificationChannel(
             NotificationChannel(CH_SERVICE, "同步服务", NotificationManager.IMPORTANCE_MIN).apply {
                 description = "保持与电脑的连接"
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_MIRROR, "投屏到电脑", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "投屏进行中的常驻通知（手机黑屏 / 停止投屏）"
                 setShowBadge(false)
             }
         )
@@ -228,8 +235,14 @@ object Notifier {
             Intent(ctx, SyncService::class.java).setAction(SyncService.ACTION_TOGGLE_BLACKOUT),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = Notification.Builder(ctx, CH_SERVICE)
+        val open = PendingIntent.getActivity(
+            ctx, 10,
+            Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(ctx, CH_MIRROR)
             .setSmallIcon(R.drawable.ic_shortcut_clip)
+            .setContentIntent(open)
             .setContentTitle("正在投屏到电脑")
             .setContentText(if (blackout) "手机已黑屏（伪熄屏）· 电脑仍可操作" else "电脑可查看并操作本机屏幕")
             .setOngoing(true)

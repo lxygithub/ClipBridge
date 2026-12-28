@@ -419,7 +419,7 @@ class SyncService : Service(), BridgeListener {
                 if (MirrorBlackout.show(this)) {
                     pendingBlackout = false
                     Notifier.showMirrorRunning(this, true)
-                } else if (!MirrorBlackout.canDraw(this)) {
+                } else {
                     pendingBlackout = true
                     Notifier.showOverlayNeeded(this)
                 }
@@ -447,6 +447,9 @@ class SyncService : Service(), BridgeListener {
         if (MirrorBlackout.show(this)) {
             pendingBlackout = false
             Notifier.showMirrorRunning(this, true)
+        } else {
+            pendingBlackout = true
+            Notifier.showOverlayNeeded(this)
         }
     }
 

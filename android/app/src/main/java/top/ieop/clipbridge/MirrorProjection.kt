@@ -157,6 +157,7 @@ object MirrorProjection {
             sentStart = false
             lastSentAt = 0L
             running = true
+            BridgeState.mirrorRunning.value = true
             Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h}")
         }
     }
@@ -176,6 +177,8 @@ object MirrorProjection {
     private fun stopLocked() {
         if (!running && projection == null) return
         running = false
+        BridgeState.mirrorRunning.value = false
+        BridgeState.mirrorBlackout.value = false
         val wasStarted = sentStart || projection != null
         sentStart = false
         runCatching { vd?.release() }

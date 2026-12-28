@@ -638,6 +638,15 @@ private fun ChannelScreen(
             onClick = onOpenPeers
         )
 
+        // 正在投屏：应用内也放一条控制条（手机黑屏 / 点亮屏幕 / 停止投屏），
+        // 不依赖通知栏按钮（MIUI 折叠通知时按钮藏得深）
+        val mirrorOn by BridgeState.mirrorRunning.collectAsState()
+        val mirrorDark by BridgeState.mirrorBlackout.collectAsState()
+        if (mirrorOn) {
+            Spacer(Modifier.height(10.dp))
+            MirrorBanner(dark = mirrorDark)
+        }
+
         // 正在发的那一笔：应用内也要看得见进度，不能只靠通知栏
         val sending by BridgeState.sending.collectAsState()
         sending?.let { sp ->
@@ -992,6 +1001,84 @@ private fun ChannelScreen(
                 settingsOpen = false
             }
         )
+    }
+}
+
+@Composable
+private fun MirrorBanner(dark: Boolean) {
+    val ctx = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Palette.panel, RoundedCornerShape(6.dp))
+            .border(1.dp, if (dark) Palette.teal else Palette.amber, RoundedCornerShape(6.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("正在投屏到电脑", color = Palette.ink, fontSize = 12.sp)
+            Text(
+                if (dark) "手机已黑屏（伪熄屏）· 电脑仍可操作" else "电脑可查看并操作本机屏幕",
+                color = Palette.faint,
+                fontSize = 9.sp
+            )
+        }
+        Box(
+            modifier = Modifier
+                .background(
+                    if (dark) Color(0xFF14312A) else Palette.void,
+                    RoundedCornerShape(4.dp)
+                )
+                .border(1.dp, if (dark) Palette.teal else Palette.border, RoundedCornerShape(4.dp))
+                .clickable {
+                    if (!dark) {
+                        if (!MirrorBlackout.canDraw(ctx)) {
+                            SyncService.pendingBlackout = true
+                            toast(ctx, "请先允许 ClipBridge「显示在其他应用上层」")
+                            runCatching {
+                                ctx.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${ctx.packageName}")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }.onFailure { toast(ctx, "打不开悬浮窗权限页：${it.message}") }
+                        } else if (MirrorBlackout.show(ctx)) {
+                            SyncService.pendingBlackout = false
+                            Notifier.showMirrorRunning(ctx, true)
+                        } else {
+                            toast(ctx, "黑屏失败：系统拒绝了悬浮窗，请检查悬浮窗权限")
+                        }
+                    } else {
+                        SyncService.pendingBlackout = false
+                        MirrorBlackout.hide(ctx)
+                        Notifier.showMirrorRunning(ctx, false)
+                    }
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                if (dark) "点亮屏幕" else "手机黑屏",
+                color = if (dark) Palette.teal else Palette.amber,
+                fontSize = 10.sp
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .background(Palette.void, RoundedCornerShape(4.dp))
+                .border(1.dp, Palette.border, RoundedCornerShape(4.dp))
+                .clickable {
+                    ctx.startService(
+                        Intent(ctx, SyncService::class.java).setAction(SyncService.ACTION_STOP_MIRROR)
+                    )
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text("停止投屏", color = Palette.dim, fontSize = 10.sp)
+        }
     }
 }
 

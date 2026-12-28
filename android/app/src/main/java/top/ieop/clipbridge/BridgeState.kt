@@ -63,6 +63,11 @@ object BridgeState {
     /** 电脑的显示名（来自电脑的 HELLO），列表里「发往 xxx / 来自 xxx」用它 */
     val peerName = MutableStateFlow("")
 
+    /** 是否正在投屏到电脑（主页顶部显示控制条：手机黑屏 / 停止投屏） */
+    val mirrorRunning = MutableStateFlow(false)
+    /** 手机是否处于伪熄屏黑幕 */
+    val mirrorBlackout = MutableStateFlow(false)
+
     fun set(newState: String) {
         state.value = newState
     }

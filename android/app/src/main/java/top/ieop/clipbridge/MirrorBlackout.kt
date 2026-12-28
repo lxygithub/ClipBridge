@@ -67,6 +67,7 @@ object MirrorBlackout {
                     wm.addView(v, lp)
                     view = v
                     showing = true
+                    BridgeState.mirrorBlackout.value = true
                     true
                 }
             } catch (e: Throwable) {
@@ -84,6 +85,7 @@ object MirrorBlackout {
             val v = view
             view = null
             showing = false
+            BridgeState.mirrorBlackout.value = false
             if (v != null) {
                 runCatching {
                     v.context.getSystemService(WindowManager::class.java)?.removeView(v)
