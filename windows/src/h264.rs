@@ -87,6 +87,7 @@ fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// 是否包含 IDR（NAL type 5）关键帧。
+#[allow(dead_code)]
 pub fn is_keyframe(data: &[u8]) -> bool {
     split_annexb(data).iter().any(|nal| !nal.is_empty() && (nal[0] & 0x1f) == 5)
 }

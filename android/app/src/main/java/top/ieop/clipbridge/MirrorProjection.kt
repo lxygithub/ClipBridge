@@ -33,9 +33,9 @@ object MirrorProjection {
     private const val BITRATE = 3_500_000
     // 画面静止判定：P 帧（帧间差分）小于该字节数视为「画面没变」；
     // 连续 IDLE_MS 没变化就暂停编码器，只每 PROBE_MS 探测一帧，避免静止画面空转发热。
-    private const val STATIC_FRAME_BYTES = 1800
-    private const val IDLE_MS = 1200L
-    private const val PROBE_MS = 450L
+    private const val STATIC_FRAME_BYTES = 900
+    private const val IDLE_MS = 1500L
+    private const val PROBE_MS = 600L
     private const val TICK_MS = 140L
 
     private val lock = Any()
@@ -293,19 +293,27 @@ object MirrorProjection {
         })
     }.isSuccess
 
-    /** 电脑发来键鼠操作：立刻唤醒编码器全速出帧（静止挂起时最多 0.45s 才探测到变化，交互不能等）。 */
-    fun noteRemoteInput() {
+    /** 电脑发来键鼠操作：立刻唤醒编码器全速出帧（静止挂起时最多 0.6s 才探测到变化，交互不能等）。 */
+    fun noteRemoteInput() = wakeEncoder()
+
+    /** 手机本机有界面变化（无障碍事件）：同样立即唤醒，避免手机上滑动后要等探测周期。 */
+    fun noteScreenActivity() = wakeEncoder()
+
+    private var wakePosted = false
+    private fun wakeEncoder() {
         val h = handler ?: return
-        val app = appCtx ?: return
         if (!running) return
+        if (wakePosted) return
+        wakePosted = true
         h.post {
+            wakePosted = false
             if (!running) return@post
             lastActiveAt = SystemClock.uptimeMillis()
             probing = false
             if (suspended) {
                 val codec = encoder ?: return@post
                 if (suspendEncoder(codec, false)) suspended = false
-                // 交互后立刻要一帧完整关键帧，PC 端不用等下一个 5 秒关键帧周期
+                // 唤醒后立刻要一帧完整关键帧，PC 端不用等下一个 5 秒关键帧周期
                 runCatching {
                     codec.setParameters(Bundle().apply {
                         putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)

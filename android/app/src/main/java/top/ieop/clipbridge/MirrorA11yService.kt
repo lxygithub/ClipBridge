@@ -35,7 +35,16 @@ class MirrorA11yService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // 只用来感应「手机本机界面在变化」：唤醒静止挂起的投屏编码器，不记录内容
+        val ev = event ?: return
+        if (ev.packageName == packageName) return
+        when (ev.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> MirrorProjection.noteScreenActivity()
+        }
+    }
 
     override fun onInterrupt() {}
 
