@@ -14,3 +14,6 @@
 /android/gradle/gradle-daemon-jvm.properties
 
 dist/*.tmp
+
+# 本地下载的构建产物
+/dist/
