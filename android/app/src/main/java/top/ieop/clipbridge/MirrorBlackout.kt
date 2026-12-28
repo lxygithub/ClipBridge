@@ -8,25 +8,27 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.TextView
 
 /**
- * 投屏时的「伪熄屏」：全屏纯黑、不可触摸的悬浮窗 + 保持屏幕常亮。
+ * 投屏时的「伪熄屏」：全屏纯黑、不可触摸的悬浮窗 + 保持屏幕常亮，另外在底部挂一个
+ * 很小的可点「轻点此处点亮屏幕」入口（手机端点它唤醒；不能用全屏可触摸遮罩，
+ * HyperOS 会把可触摸遮罩整层采进投屏流，导致电脑端画面全黑）。
  *
  * 为什么不是真熄屏：普通 App 没有权限在物理屏幕断电后继续让 MediaProjection 出帧
  * （那是 scrcpy 靠 adb/root 调系统隐藏接口做的事）。这层黑幕盖在上面，
- * 底层 App 照常渲染、照常被采集，PC 端画面和键鼠注入完全不受影响；
- * OLED 上黑像素不发光，省电效果接近熄屏。
+ * 底层 App 照常渲染、照常被采集，PC 端画面和键鼠注入完全不受影响。
  */
 object MirrorBlackout {
     private const val TAG = "MirrorBlackout"
     private val main = Handler(Looper.getMainLooper())
 
     @Volatile private var view: View? = null
-    @Volatile private var lpRef: WindowManager.LayoutParams? = null
+    @Volatile private var wakeView: View? = null
     @Volatile private var showing = false
 
     fun canDraw(ctx: Context): Boolean =
@@ -44,25 +46,18 @@ object MirrorBlackout {
             else try {
                 val wm = app.getSystemService(WindowManager::class.java)
                 if (wm == null) false else {
-                    val v = View(app).apply {
-                        setBackgroundColor(Color.BLACK)
-                        isClickable = true
-                        // 黑屏时物理屏幕全局拦截触摸：点一下屏幕就点亮（退出黑屏）
-                        setOnTouchListener { _, ev ->
-                            if (ev.actionMasked == MotionEvent.ACTION_UP) wakeFromUser(app)
-                            true
-                        }
-                    }
+                    val v = View(app).apply { setBackgroundColor(Color.BLACK) }
                     val lp = WindowManager.LayoutParams().apply {
                         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         format = PixelFormat.OPAQUE
                         alpha = 1.0f
-                        // FLAG_SECURE：这层黑幕不进入 MediaProjection/截图（电脑端仍然看到下层真实画面），
-                        // 但手机物理屏幕上它照样是纯黑不透明。
-                        // 不能再设 screenBrightness=0：系统 dim 层会被采进投屏流，把电脑端画面压成全黑。
-                        // 也不能常驻 FLAG_NOT_TOUCHABLE：否则手机点屏幕无法点亮；
-                        // 电脑远程手势注入前会临时加回该 flag（setPassThrough），手势结束再恢复。
-                        flags = WindowManager.LayoutParams.FLAG_SECURE or
+                        // 把窗口亮度压到最低：HyperOS 会把悬浮窗按半透明合成，
+                        // 仅靠黑幕盖不严；压亮度后物理屏幕接近全黑。
+                        // 系统 dim 层会被采进投屏流，但 PC 端在黑屏期间有自动亮度增益补偿。
+                        screenBrightness = 0.0f
+                        // 必须保持 FLAG_NOT_TOUCHABLE：电脑键鼠注入的手势才能直接落到下层 App；
+                        // HyperOS 对「不可触摸」悬浮窗按半透明合成，可触摸时会整层采进投屏流。
+                        flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -70,9 +65,6 @@ object MirrorBlackout {
                         width = WindowManager.LayoutParams.MATCH_PARENT
                         height = WindowManager.LayoutParams.MATCH_PARENT
                         gravity = Gravity.TOP or Gravity.START
-                        // 系统调暗窗口会叠一层 dim 层并被 MediaProjection 采入，
-                        // 所以 PC 端黑屏期间会自动做亮度/增益补偿。
-                        // 纯黑悬浮窗在 OLED 上黑像素本来就不发光（照样省电），LCD 只是遮光不省背光。
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             layoutInDisplayCutoutMode =
                                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -82,8 +74,34 @@ object MirrorBlackout {
                         }
                     }
                     wm.addView(v, lp)
+
+                    // 底部很小的可触摸「点亮」入口（只占文字大小区域，不挡全屏键鼠注入）
+                    val wv = TextView(app).apply {
+                        text = "轻点此处点亮屏幕"
+                        setTextColor(0x55FFFFFF)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        gravity = Gravity.CENTER
+                        setPadding(36, 18, 36, 18)
+                        setBackgroundColor(Color.TRANSPARENT)
+                        isClickable = true
+                        setOnClickListener { wakeFromUser(app) }
+                    }
+                    val wlp = WindowManager.LayoutParams().apply {
+                        type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                        format = PixelFormat.TRANSLUCENT
+                        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        width = WindowManager.LayoutParams.WRAP_CONTENT
+                        height = WindowManager.LayoutParams.WRAP_CONTENT
+                        gravity = Gravity.BOTTOM or Gravity.START
+                        x = 28
+                        y = 120
+                    }
+                    runCatching { wm.addView(wv, wlp) }
+
                     view = v
-                    lpRef = lp
+                    wakeView = wv
                     showing = true
                     BridgeState.mirrorBlackout.value = true
                     true
@@ -98,25 +116,7 @@ object MirrorBlackout {
         return true
     }
 
-    /** 电脑通过无障碍注入手势期间，临时让黑幕不拦截触摸，让事件落到下层 App。 */
-    fun setPassThrough(pass: Boolean) {
-        if (Looper.myLooper() == Looper.getMainLooper()) applyPassThrough(pass)
-        else main.post { applyPassThrough(pass) }
-    }
-
-    private fun applyPassThrough(pass: Boolean) {
-        val v = view ?: return
-        val lp = lpRef ?: return
-        val wm = v.context.getSystemService(WindowManager::class.java) ?: return
-        lp.flags = if (pass) {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        } else {
-            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        }
-        runCatching { wm.updateViewLayout(v, lp) }
-    }
-
-    /** 用户在手机黑屏状态下点屏幕：点亮（撤黑幕）并同步通知电脑。 */
+    /** 用户在手机黑屏状态下点底部「点亮」：撤黑幕并同步通知电脑。 */
     private fun wakeFromUser(app: Context) {
         if (!showing) return
         hide(app)
@@ -130,14 +130,16 @@ object MirrorBlackout {
     fun hide(ctx: Context? = null) {
         val run = {
             val v = view
+            val wv = wakeView
             view = null
-            lpRef = null
+            wakeView = null
             showing = false
             BridgeState.mirrorBlackout.value = false
-            if (v != null) {
-                runCatching {
-                    v.context.getSystemService(WindowManager::class.java)?.removeView(v)
-                }.onFailure { Log.w(TAG, "hide failed: ${it.message}") }
+            val wm = v?.context?.getSystemService(WindowManager::class.java)
+                ?: wv?.context?.getSystemService(WindowManager::class.java)
+            if (wm != null) {
+                if (wv != null) runCatching { wm.removeView(wv) }
+                if (v != null) runCatching { wm.removeView(v) }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) run()

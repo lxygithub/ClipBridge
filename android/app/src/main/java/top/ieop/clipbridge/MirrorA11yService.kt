@@ -77,7 +77,7 @@ class MirrorA11yService : AccessibilityService() {
             "tap" -> {
                 val x = (o.optDouble("x", 0.5) * w).toFloat()
                 val y = (o.optDouble("y", 0.5) * h).toFloat()
-                tapAt(x, y, 60L)
+                tapAt(x, y, 40L)
             }
             "long" -> {
                 val x = (o.optDouble("x", 0.5) * w).toFloat()
@@ -98,8 +98,8 @@ class MirrorA11yService : AccessibilityService() {
                 // dir=up：内容往上看（手指向下划）；dir=down：内容往下翻（手指向上划）
                 val up = o.optString("dir") == "up"
                 val d = h * 0.16f
-                if (up) swipe(x, (y - d).coerceAtLeast(0f), x, (y + d).coerceAtMost(h), 180L)
-                else swipe(x, (y + d).coerceAtMost(h), x, (y - d).coerceAtLeast(0f), 180L)
+                if (up) swipe(x, (y - d).coerceAtLeast(0f), x, (y + d).coerceAtMost(h), 130L)
+                else swipe(x, (y + d).coerceAtMost(h), x, (y - d).coerceAtLeast(0f), 130L)
             }
             "key" -> when (o.optString("k")) {
                 "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -131,30 +131,9 @@ class MirrorA11yService : AccessibilityService() {
         dispatchRemote(g, durationMs)
     }
 
-    /** 手势代号：连续快速点击/滚轮时，旧手势的回调不能把新握手势的放行状态提前关掉。 */
-    @Volatile private var gestureGen = 0
-
-    /** 电脑注入的手势先临时放行黑幕悬浮窗（否则触摸会被黑幕吃掉）。 */
+    /** 黑幕是全屏 NOT_TOUCHABLE 的，手势直接注入即可，不再需要切换悬浮窗标志。 */
     private fun dispatchRemote(g: GestureDescription, durationMs: Long) {
-        val gen = ++gestureGen
-        MirrorBlackout.setPassThrough(true)
-        val restore = {
-            if (gen == gestureGen) MirrorBlackout.setPassThrough(false)
-        }
-        val cb = object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                main.postDelayed({ restore() }, 180)
-            }
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                main.postDelayed({ restore() }, 180)
-            }
-        }
-        // 等 WindowManager 把「不拦截触摸」的 flag 落到输入分发器，再注入手势
-        main.postDelayed({
-            val ok = runCatching { dispatchGesture(g, cb, null) }.getOrDefault(false)
-            if (!ok) restore()
-            else main.postDelayed({ restore() }, durationMs + 400)
-        }, 50)
+        runCatching { dispatchGesture(g, null, null) }
     }
 
     /** 当前有焦点的输入框；没有就看焦点节点的可编辑子节点。 */
