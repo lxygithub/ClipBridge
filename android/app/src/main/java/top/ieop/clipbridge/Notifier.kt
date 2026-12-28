@@ -17,7 +17,9 @@ object Notifier {
     const val CH_TEXT = "clip_text"
     const val CH_FILE = "clip_file"
     const val CH_SERVICE = "service_alive"
-    const val CH_MIRROR = "mirror_running"
+    // v2：旧渠道创建时是 IMPORTANCE_LOW，MIUI 会把它折叠进「不重要通知」甚至藏起来；
+    // 渠道重要性创建后改不了，只能换新 id 用 DEFAULT + 静音重建，保证通知栏一眼能看到。
+    const val CH_MIRROR = "mirror_running_v2"
     const val FG_ID = 1
     const val FILE_ID = 2
 
@@ -39,8 +41,10 @@ object Notifier {
             }
         )
         nm.createNotificationChannel(
-            NotificationChannel(CH_MIRROR, "投屏到电脑", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(CH_MIRROR, "投屏到电脑", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "投屏进行中的常驻通知（手机黑屏 / 停止投屏）"
+                setSound(null, null)
+                enableVibration(false)
                 setShowBadge(false)
             }
         )
