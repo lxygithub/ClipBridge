@@ -6,6 +6,7 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -317,6 +318,16 @@ private val shortFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
  * 断线时线变灰、节点变红，不用点进设置才知道。
  */
 const val MIRROR_CONSENT_ACTION = "top.ieop.clipbridge.MIRROR_CONSENT"
+
+/** AlertDialog 里的 LocalContext 是 ContextThemeWrapper，不是 Activity；一路剥到真正的 MainActivity。 */
+fun Context.findMainActivity(): MainActivity? {
+    var c: Context? = this
+    while (c != null) {
+        if (c is MainActivity) return c
+        c = (c as? ContextWrapper)?.baseContext
+    }
+    return null
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -1925,13 +1936,17 @@ private fun SettingsDialog(
                     Text("管理 ›", color = Palette.teal, fontSize = 11.sp)
                 }
                 Spacer(Modifier.height(10.dp))
-                val act = LocalContext.current as? MainActivity
+                val actCtx = LocalContext.current
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Palette.void, RoundedCornerShape(4.dp))
                         .border(1.dp, Palette.border, RoundedCornerShape(4.dp))
-                        .clickable { act?.requestMirrorConsent() }
+                        .clickable {
+                            val act = actCtx.findMainActivity()
+                            if (act != null) act.requestMirrorConsent()
+                            else toast(actCtx, "找不到界面，请从桌面重新打开 ClipBridge")
+                        }
                         .padding(horizontal = 10.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
