@@ -9,6 +9,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 
@@ -25,6 +26,7 @@ object MirrorBlackout {
     private val main = Handler(Looper.getMainLooper())
 
     @Volatile private var view: View? = null
+    @Volatile private var lpRef: WindowManager.LayoutParams? = null
     @Volatile private var showing = false
 
     fun canDraw(ctx: Context): Boolean =
@@ -42,7 +44,15 @@ object MirrorBlackout {
             else try {
                 val wm = app.getSystemService(WindowManager::class.java)
                 if (wm == null) false else {
-                    val v = View(app).apply { setBackgroundColor(Color.BLACK) }
+                    val v = View(app).apply {
+                        setBackgroundColor(Color.BLACK)
+                        isClickable = true
+                        // 黑屏时物理屏幕全局拦截触摸：点一下屏幕就点亮（退出黑屏）
+                        setOnTouchListener { _, ev ->
+                            if (ev.actionMasked == MotionEvent.ACTION_UP) wakeFromUser(app)
+                            true
+                        }
+                    }
                     val lp = WindowManager.LayoutParams().apply {
                         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         format = PixelFormat.OPAQUE
@@ -51,8 +61,9 @@ object MirrorBlackout {
                         // 仅靠黑幕盖不严；压亮度后物理屏幕接近全黑。
                         // 系统 dim 层会被采进投屏流，但 PC 端在黑屏期间有自动亮度增益补偿。
                         screenBrightness = 0.0f
-                        flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        // 注意：不能常驻 FLAG_NOT_TOUCHABLE，否则手机点屏幕无法点亮；
+                        // 电脑远程手势注入前会临时加回该 flag（setPassThrough），手势结束再恢复。
+                        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
@@ -72,6 +83,7 @@ object MirrorBlackout {
                     }
                     wm.addView(v, lp)
                     view = v
+                    lpRef = lp
                     showing = true
                     BridgeState.mirrorBlackout.value = true
                     true
@@ -86,10 +98,40 @@ object MirrorBlackout {
         return true
     }
 
+    /** 电脑通过无障碍注入手势期间，临时让黑幕不拦截触摸，让事件落到下层 App。 */
+    fun setPassThrough(pass: Boolean) {
+        if (Looper.myLooper() == Looper.getMainLooper()) applyPassThrough(pass)
+        else main.post { applyPassThrough(pass) }
+    }
+
+    private fun applyPassThrough(pass: Boolean) {
+        val v = view ?: return
+        val lp = lpRef ?: return
+        val wm = v.context.getSystemService(WindowManager::class.java) ?: return
+        lp.flags = if (pass) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        runCatching { wm.updateViewLayout(v, lp) }
+    }
+
+    /** 用户在手机黑屏状态下点屏幕：点亮（撤黑幕）并同步通知电脑。 */
+    private fun wakeFromUser(app: Context) {
+        if (!showing) return
+        hide(app)
+        SyncService.pendingBlackout = false
+        if (MirrorProjection.isRunning) {
+            Notifier.showMirrorRunning(app, false)
+            runCatching { Native.nativeSendMirrorBlackoutState(false) }
+        }
+    }
+
     fun hide(ctx: Context? = null) {
         val run = {
             val v = view
             view = null
+            lpRef = null
             showing = false
             BridgeState.mirrorBlackout.value = false
             if (v != null) {

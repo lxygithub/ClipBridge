@@ -4,7 +4,6 @@
 //! 输出：BGRA/RGBA 帧（由 MF 的 NV12 输出做一次 CPU 颜色转换得到）。
 
 use anyhow::{Context, Result};
-use windows::core::GUID;
 use windows::Win32::Media::MediaFoundation::{
     CMSH264DecoderMFT, IMFMediaBuffer, IMFMediaType, IMFTransform, MFCreateMemoryBuffer,
     MFCreateMediaType, MFCreateSample, MFShutdown, MFStartup, MFSTARTUP_FULL,
@@ -310,9 +309,10 @@ impl Decoder {
                 let r = ((298 * c + 409 * v + 128) >> 8).clamp(0, 255);
                 let g = ((298 * c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255);
                 let b = ((298 * c + 516 * u + 128) >> 8).clamp(0, 255);
-                *out_row.add(x * 4) = r as u8;
+                // 直接写 BGRA（DIB 原生字节序），UI 线程可整块 memcpy 更新 DIB
+                *out_row.add(x * 4) = b as u8;
                 *out_row.add(x * 4 + 1) = g as u8;
-                *out_row.add(x * 4 + 2) = b as u8;
+                *out_row.add(x * 4 + 2) = r as u8;
                 *out_row.add(x * 4 + 3) = 255;
             }
         }

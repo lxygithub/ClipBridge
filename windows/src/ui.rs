@@ -287,7 +287,7 @@ pub struct App {
     search_hwnd: AtomicIsize,
     /// 投屏状态：0 空闲、1 已请求等手机授权、2 投屏中
     mirror_state: AtomicIsize,
-    /// 最近一帧投屏画面（RGBA 自上而下），由网络线程写入
+    /// 最近一帧投屏画面（BGRA 自上而下，DIB 原生序），由网络线程写入
     mirror_frame: Mutex<Option<MirrorFrame>>,
     /// 解码后的 DIB 缓存：(版本号, 位图)，只在 UI 线程用
     mirror_dib: Mutex<Option<(u64, clipimg::Thumb)>>,
@@ -301,13 +301,15 @@ pub struct App {
     mirror_gain: Mutex<f32>,
     /// 是否已有一条待处理的投屏重绘消息（合并 30fps 帧通知，避免消息队列被刷爆导致鼠标键盘无响应）
     mirror_notify_pending: std::sync::atomic::AtomicBool,
+    /// 上一次通知 UI 重绘的时间（毫秒时间戳），用来把重绘限速到约 20fps，给输入消息留余量
+    mirror_last_notify_ms: std::sync::atomic::AtomicU64,
 }
 
-/// 一帧手机投屏：解码后的 RGBA 像素（w×h×4，自上而下）。
+/// 一帧手机投屏：解码后的 BGRA 像素（w×h×4，自上而下，DIB 原生字节序）。
 pub struct MirrorFrame {
     pub w: u32,
     pub h: u32,
-    pub rgba: Vec<u8>,
+    pub pixels: Vec<u8>,
 }
 
 /// 预览中的图：已经缩到长边 ≤1600 的位图 + 原始尺寸，面板里再按窗口大小贴合。
@@ -391,6 +393,7 @@ impl App {
             mirror_blackout: AtomicIsize::new(0),
             mirror_gain: Mutex::new(1.0),
             mirror_notify_pending: std::sync::atomic::AtomicBool::new(false),
+            mirror_last_notify_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -592,6 +595,7 @@ impl App {
                         dc: t.dc,
                         w: t.w,
                         h: t.h,
+                        bits: t.bits,
                     }));
                 }
             }
@@ -614,6 +618,7 @@ impl App {
                     dc: boxed.dc,
                     w: boxed.w,
                     h: boxed.h,
+                    bits: boxed.bits,
                 },
             ),
         );
@@ -1053,6 +1058,18 @@ impl App {
         }
     }
 
+    /// 手机端点了黑幕把屏幕点亮：同步 PC 端黑屏按钮状态并停止亮度补偿。
+    pub fn set_mirror_blackout_state(&self, on: bool) {
+        self.mirror_blackout.store(if on { 1 } else { 0 }, Ordering::Relaxed);
+        if !on {
+            *self.mirror_gain.lock().unwrap() = 1.0;
+        }
+        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+        }
+    }
+
     fn clear_mirror_frame(&self) {
         *self.mirror_frame.lock().unwrap() = None;
         let old = self.mirror_dib.lock().unwrap().take();
@@ -1138,10 +1155,19 @@ impl App {
             }
         }
         self.mirror_ver.fetch_add(1, Ordering::Relaxed);
-        *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, rgba });
+        *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, pixels: rgba });
         // 后台（文件/日志页）时只更新最新帧不刷 UI，避免干扰文件操作；回到投屏页时自然显示最新帧
         if self.page() == 2 {
-            self.notify_mirror_ui();
+            // 重绘限速 ~20fps：解码仍 30fps 取最新帧，但 UI 线程不会一直占满，点击/打字即时响应
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let last = self.mirror_last_notify_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 45 {
+                self.mirror_last_notify_ms.store(now, Ordering::Relaxed);
+                self.notify_mirror_ui();
+            }
         }
     }
 
@@ -2918,34 +2944,30 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
     let btn = mirror_btn_rect(w, h);
 
     if state == 2 {
-        // 画面：帧版本变了就重建 DIB，然后等比贴到画面区
+        // 画面：同尺寸帧原地覆盖 DIB 像素（零分配/不重建位图），尺寸变了才重建
         let ver = app.mirror_ver.load(Ordering::Relaxed);
-        let mut rebuilt = false;
         {
             let frame = app.mirror_frame.lock().unwrap();
             if let Some(f) = frame.as_ref() {
                 let mut cache = app.mirror_dib.lock().unwrap();
                 let stale = match cache.as_ref() {
-                    Some((v, _)) => *v != ver,
+                    Some((v, d)) => *v != ver || d.w != f.w as i32 || d.h != f.h as i32,
                     None => true,
                 };
                 if stale {
                     if let Some((_, old)) = cache.take() {
                         old.destroy();
                     }
-                    let bmp = clipimg::Bitmap {
-                        rgba: f.rgba.clone(),
-                        w: f.w,
-                        h: f.h,
-                    };
-                    if let Some(dib) = clipimg::dib_from_rgba(&bmp) {
+                    if let Some(dib) = clipimg::dib_from_bgra(f.w, f.h, &f.pixels) {
                         *cache = Some((ver, dib));
-                        rebuilt = true;
+                    }
+                } else if let Some((v, dib)) = cache.as_mut() {
+                    if clipimg::update_dib_bgra(dib, &f.pixels) {
+                        *v = ver;
                     }
                 }
             }
         }
-        let _ = rebuilt;
         let vid = mirror_video_rect(app, w, h);
         let cache = app.mirror_dib.lock().unwrap();
         if let Some((_, dib)) = cache.as_ref() {

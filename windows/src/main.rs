@@ -1106,9 +1106,19 @@ async fn handle_conn(
                                     }
                                     if let Some(bmp) = clipimg::decode_any(&payload) {
                                         frames += 1;
-                                        app.mirror_frame(bmp.w, bmp.h, bmp.rgba);
+                                        // decode_any 给 RGBA；投屏管线约定 BGRA（DIB 序），换一下 R/B
+                                        let mut px = bmp.rgba;
+                                        for p in px.chunks_exact_mut(4) {
+                                            p.swap(0, 2);
+                                        }
+                                        app.mirror_frame(bmp.w, bmp.h, px);
                                     }
                                 }
+                            }
+                            protocol::MSG_BLACKOUT_STATE => {
+                                // 手机端点黑幕/点亮屏幕后同步状态
+                                let on = payload.first().map(|b| *b == b'1').unwrap_or(false);
+                                app.set_mirror_blackout_state(on);
                             }
                             protocol::MSG_MIRROR_END => break,
                             _ => {}

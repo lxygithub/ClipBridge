@@ -433,6 +433,8 @@ pub struct Thumb {
     pub dc: isize,
     pub w: i32,
     pub h: i32,
+    /// CreateDIBSection 的像素内存首地址，用于同尺寸帧原地更新
+    pub bits: *mut u8,
 }
 
 // 位图句柄只在 UI 线程用；放进 Mutex 缓存需要能跨线程搬运这个「句柄数字」。
@@ -504,6 +506,7 @@ unsafe fn nearest_dib(src: &Bitmap, tw: i32, th: i32) -> Option<Thumb> {
         dc,
         w: tw,
         h: th,
+        bits,
     })
 }
 
@@ -546,31 +549,35 @@ pub unsafe fn make_fit(path: &Path, max: i32) -> Option<(Thumb, u32, u32)> {
     nearest_dib(&flat, tw, th).map(|t| (t, ow, oh))
 }
 
-/// 把整帧 RGBA（投屏帧解码结果）原尺寸塞进一张 DIB，供 draw_thumb 直接 StretchBlt 显示。
-pub unsafe fn dib_from_rgba(src: &Bitmap) -> Option<Thumb> {
-    let (w, h) = (src.w as i32, src.h as i32);
-    if w <= 0 || h <= 0 {
+/// 把整帧 BGRA（投屏解码结果，DIB 原生字节序）原尺寸塞进一张 DIB。
+pub unsafe fn dib_from_bgra(w: u32, h: u32, src: &[u8]) -> Option<Thumb> {
+    let (wi, hi) = (w as i32, h as i32);
+    if wi <= 0 || hi <= 0 {
         return None;
     }
-    let n = src.w as usize * src.h as usize;
-    if src.rgba.len() < n * 4 {
+    let n = w as usize * h as usize * 4;
+    if src.len() < n {
         return None;
     }
-    let (hbmp, dc, bits) = new_dib(w, h)?;
-    for i in 0..n {
-        let s = i * 4;
-        let d = i * 4;
-        *bits.add(d) = src.rgba[s + 2];
-        *bits.add(d + 1) = src.rgba[s + 1];
-        *bits.add(d + 2) = src.rgba[s];
-        *bits.add(d + 3) = 255;
-    }
+    let (hbmp, dc, bits) = new_dib(wi, hi)?;
+    std::ptr::copy_nonoverlapping(src.as_ptr(), bits, n);
     Some(Thumb {
         hbmp,
         dc,
-        w,
-        h,
+        w: wi,
+        h: hi,
+        bits,
     })
+}
+
+/// 同尺寸新帧直接覆盖 DIB 像素内存，不重建位图（30fps 下省掉每帧 CreateDIBSection/DeleteObject）。
+pub unsafe fn update_dib_bgra(thumb: &Thumb, src: &[u8]) -> bool {
+    let n = thumb.w as usize * thumb.h as usize * 4;
+    if thumb.bits.is_null() || src.len() < n {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(src.as_ptr(), thumb.bits, n);
+    true
 }
 
 /// 把缩略图贴到 `box_` 里（等比居中，多余留白）。

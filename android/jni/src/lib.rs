@@ -1048,6 +1048,30 @@ impl Session {
         }
     }
 
+    /// 手机端伪熄屏状态变化（例如手机点亮屏幕）通知电脑，走同一条投屏流。
+    fn mirror_blackout_state(&self, on: bool) -> bool {
+        let mut guard = self.mirror_tx.lock().unwrap();
+        let Some(mut send) = guard.take() else { return false };
+        let payload: &[u8] = if on { b"1" } else { b"0" };
+        let ok = rt().block_on(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    protocol::write_frame(&mut send, protocol::MSG_BLACKOUT_STATE, payload),
+                )
+                .await,
+                Ok(Ok(()))
+            )
+        });
+        if ok {
+            *guard = Some(send);
+            true
+        } else {
+            let _ = rt().block_on(async { send.finish() });
+            false
+        }
+    }
+
     /// 收尾：写 MSG_MIRROR_END 并结束流。
     fn mirror_end(&self) {
         let stream = self.mirror_tx.lock().unwrap().take();
@@ -1606,6 +1630,20 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorFrame(
     let sess = slot().lock().unwrap().clone();
     match sess {
         Some(sess) if sess.mirror_frame(jpeg) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// `Native.sendMirrorBlackoutState(on)`：手机端伪熄屏状态回传电脑。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorBlackoutState(
+    _env: JNIEnv,
+    _class: JObject,
+    on: jboolean,
+) -> jboolean {
+    let sess = slot().lock().unwrap().clone();
+    match sess {
+        Some(sess) if sess.mirror_blackout_state(on != 0) => JNI_TRUE,
         _ => JNI_FALSE,
     }
 }

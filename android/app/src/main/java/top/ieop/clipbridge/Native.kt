@@ -68,6 +68,9 @@ object Native {
     /** 写一帧投屏数据（H.264 码流 / 兼容旧 JPEG）；返回 false 表示流断了，采集应立刻停。 */
     external fun nativeSendMirrorFrame(jpeg: ByteArray): Boolean
 
+    /** 手机端点黑幕/点亮屏幕后，把状态回传给电脑。 */
+    external fun nativeSendMirrorBlackoutState(on: Boolean): Boolean
+
     /** 结束投屏流。 */
     external fun nativeSendMirrorEnd()
 }
