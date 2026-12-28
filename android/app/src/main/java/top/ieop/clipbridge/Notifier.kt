@@ -22,6 +22,10 @@ object Notifier {
 
     /** 发送进度用独立 id：和「接收文件」同 id 会互相覆盖，一边发一边收就全乱了 */
     const val SEND_ID = 3
+    /** 投屏中常驻通知 / 「电脑请求投屏」提醒 */
+    const val MIRROR_ID = 4
+    /** 电脑请求投屏的提醒（点通知进 App 弹录屏授权） */
+    const val MIRROR_REQ_ID = 5
 
     private const val TAG_TEXT = "clip_text"
 
@@ -187,6 +191,51 @@ object Notifier {
             .setAutoCancel(true)
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(FILE_ID, n)
+    }
+
+    /** 电脑请求投屏：点通知进 App 弹出系统录屏授权框。 */
+    fun showMirrorRequest(ctx: Context) {
+        val open = PendingIntent.getActivity(
+            ctx, 6,
+            Intent(ctx, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_MIRROR_CONSENT)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(ctx, CH_TEXT)
+            .setSmallIcon(R.drawable.ic_shortcut_clip)
+            .setContentTitle("电脑请求查看 / 控制手机屏幕")
+            .setContentText("点这里，然后在系统弹框里允许录屏")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(MIRROR_REQ_ID, n)
+    }
+
+    fun cancelMirrorRequest(ctx: Context) {
+        runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(MIRROR_REQ_ID) }
+    }
+
+    /** 投屏进行中的常驻通知：带「停止」按钮，避免用户忘了还在录屏。 */
+    fun showMirrorRunning(ctx: Context) {
+        val stop = PendingIntent.getService(
+            ctx, 7,
+            Intent(ctx, SyncService::class.java).setAction(SyncService.ACTION_STOP_MIRROR),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(ctx, CH_SERVICE)
+            .setSmallIcon(R.drawable.ic_shortcut_clip)
+            .setContentTitle("正在投屏到电脑")
+            .setContentText("电脑可查看并操作本机屏幕")
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止投屏", stop).build())
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(MIRROR_ID, n)
+    }
+
+    fun cancelMirror(ctx: Context) {
+        runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(MIRROR_ID) }
+        cancelMirrorRequest(ctx)
     }
 
     /** 常驻通知：显示连接状态。 */

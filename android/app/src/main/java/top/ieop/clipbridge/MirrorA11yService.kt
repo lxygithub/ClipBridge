@@ -1,0 +1,196 @@
+package top.ieop.clipbridge
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Path
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import org.json.JSONObject
+
+/**
+ * 远程控制用的无障碍服务：电脑发来的键鼠事件在这里变成手势/文本注入。
+ *
+ * 只做三件事：
+ * - 点按 / 长按 / 滑动（dispatchGesture）
+ * - 返回 / 主页 / 最近任务（performGlobalAction）
+ * - 对当前焦点输入框追加文字、退格、回车（ACTION_SET_TEXT / ACTION_IME_ENTER）
+ *
+ * 坐标是 0..1 的归一化值，乘真实屏幕像素再用；注入全部在主线程执行。
+ */
+class MirrorA11yService : AccessibilityService() {
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onInterrupt() {}
+
+    companion object {
+        private const val TAG = "MirrorA11y"
+        @Volatile private var instance: MirrorA11yService? = null
+        private val main = Handler(Looper.getMainLooper())
+
+        fun isEnabled(ctx: Context): Boolean {
+            val expected = "${ctx.packageName}/${MirrorA11yService::class.java.name}"
+            val flat = runCatching {
+                SettingsSecureGet(ctx, "enabled_accessibility_services")
+            }.getOrNull().orEmpty()
+            if (flat.split(':').any { it.equals(expected, ignoreCase = true) }) return true
+            return instance != null
+        }
+
+        private fun SettingsSecureGet(ctx: Context, key: String): String =
+            android.provider.Settings.Secure.getString(ctx.contentResolver, key) ?: ""
+
+        /** 电脑发来一条键鼠事件（JSON），转到主线程注入。 */
+        fun handleInput(json: String) {
+            val svc = instance ?: return
+            main.post { runCatching { svc.inject(json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") } }
+        }
+    }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun inject(json: String) {
+        val o = runCatching { JSONObject(json) }.getOrNull() ?: return
+        val (sw, sh) = screenSize()
+        val w = sw.toFloat()
+        val h = sh.toFloat()
+        when (o.optString("op")) {
+            "tap" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                tapAt(x, y, 60L)
+            }
+            "long" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                tapAt(x, y, 600L)
+            }
+            "drag" -> {
+                val x1 = (o.optDouble("x1", 0.5) * w).toFloat()
+                val y1 = (o.optDouble("y1", 0.5) * h).toFloat()
+                val x2 = (o.optDouble("x2", 0.5) * w).toFloat()
+                val y2 = (o.optDouble("y2", 0.5) * h).toFloat()
+                val ms = o.optLong("ms", 260L).coerceIn(80L, 1200L)
+                swipe(x1, y1, x2, y2, ms)
+            }
+            "scroll" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                // dir=up：内容往上看（手指向下划）；dir=down：内容往下翻（手指向上划）
+                val up = o.optString("dir") == "up"
+                val d = h * 0.16f
+                if (up) swipe(x, (y - d).coerceAtLeast(0f), x, (y + d).coerceAtMost(h), 180L)
+                else swipe(x, (y + d).coerceAtMost(h), x, (y - d).coerceAtLeast(0f), 180L)
+            }
+            "key" -> when (o.optString("k")) {
+                "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+                "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+                "enter" -> inputKey("enter")
+                "del" -> inputKey("del")
+            }
+            "text" -> inputText(o.optString("t"))
+        }
+    }
+
+    private fun tapAt(x: Float, y: Float, durationMs: Long) {
+        val path = Path().apply { moveTo(x, y) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+        runCatching { dispatchGesture(g, null, null) }
+    }
+
+    private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+        runCatching { dispatchGesture(g, null, null) }
+    }
+
+    /** 当前有焦点的输入框；没有就看焦点节点的可编辑子节点。 */
+    private fun editable(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) return focused
+        // 有些 WebView / 自绘输入框 focus 不标 editable，再找一下可编辑节点
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var guard = 0
+        while (queue.isNotEmpty() && guard++ < 300) {
+            val n = queue.removeFirst()
+            if (n.isEditable && n.isFocused) return n
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return null
+    }
+
+    private fun setNodeText(node: AccessibilityNodeInfo, text: String): Boolean {
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length)
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    private fun inputText(t: String) {
+        if (t.isEmpty()) return
+        val node = editable()
+        if (node == null) {
+            Log.w(TAG, "no editable node for text")
+            return
+        }
+        val old = node.text?.toString().orEmpty()
+        if (!setNodeText(node, old + t)) Log.w(TAG, "setText failed")
+    }
+
+    private fun inputKey(k: String) {
+        val node = editable()
+        if (node == null) {
+            Log.w(TAG, "no editable node for key $k")
+            return
+        }
+        if (k == "del") {
+            val old = node.text?.toString().orEmpty()
+            if (old.isEmpty()) return
+            val cut = if (old.isNotEmpty()) old.substring(0, old.offsetByCodePoints(old.length, -1)) else old
+            setNodeText(node, cut)
+        } else if (k == "enter") {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!node.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)) {
+                    // 某些老输入框不认 IME_ENTER：退化成在文本后加换行（多行输入框有效）
+                    val old = node.text?.toString().orEmpty()
+                    if (!setNodeText(node, old + "\n")) Log.w(TAG, "enter failed")
+                }
+            } else {
+                val old = node.text?.toString().orEmpty()
+                setNodeText(node, old + "\n")
+            }
+        }
+    }
+}

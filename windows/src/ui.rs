@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,7 +21,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, NULL_BRUSH, NULL_PEN, SetBkColor, SetBkMode, SetTextColor, DT_CENTER,
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     DT_RIGHT, DT_END_ELLIPSIS, BitBlt, SRCCOPY, SaveDC, RestoreDC, IntersectClipRect,
-    DT_WORDBREAK, DT_NOPREFIX, DT_EXPANDTABS, DT_CALCRECT,
+    DT_WORDBREAK, DT_NOPREFIX, DT_EXPANDTABS, DT_CALCRECT, ScreenToClient,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -32,8 +33,8 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, SetFocus, MOD_ALT, MOD_CONTROL, VK_A, VK_CONTROL, VK_DELETE,
-    VK_ESCAPE, VK_SHIFT, VK_V,
+    GetKeyState, RegisterHotKey, SetFocus, ReleaseCapture, SetCapture, MOD_ALT, MOD_CONTROL, VK_A,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, Shell_NotifyIconW, ShellExecuteW, NIF_ICON,
@@ -46,6 +47,8 @@ use crate::failed::{Failed, FailedStore, Origins};
 use crate::queue::Store;
 
 const WM_APP_REFRESH: u32 = WM_APP + 10;
+/// 投屏帧到了：只重绘画面，不重算列表
+const WM_APP_MIRROR: u32 = WM_APP + 11;
 const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_TICK: usize = 1;
 /// 复制/发送后的浮动提示，1.2 秒后自动消失
@@ -282,6 +285,23 @@ pub struct App {
     search: Mutex<String>,
     /// 搜索框 EDIT 子窗口句柄
     search_hwnd: AtomicIsize,
+    /// 投屏状态：0 空闲、1 已请求等手机授权、2 投屏中
+    mirror_state: AtomicIsize,
+    /// 最近一帧投屏画面（RGBA 自上而下），由网络线程写入
+    mirror_frame: Mutex<Option<MirrorFrame>>,
+    /// 解码后的 DIB 缓存：(版本号, 位图)，只在 UI 线程用
+    mirror_dib: Mutex<Option<(u64, clipimg::Thumb)>>,
+    /// 左键按在投屏画面上的起点 + 按下时刻（用于区分「点按」和「拖动」）
+    mirror_down: Mutex<Option<(POINT, Instant)>>,
+    /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此重建）
+    mirror_ver: std::sync::atomic::AtomicU64,
+}
+
+/// 一帧手机投屏：解码后的 RGBA 像素（w×h×4，自上而下）。
+pub struct MirrorFrame {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// 预览中的图：已经缩到长边 ≤1600 的位图 + 原始尺寸，面板里再按窗口大小贴合。
@@ -297,6 +317,12 @@ pub struct Preview {
 pub enum Outgoing {
     Text(String),
     Image(Vec<u8>),
+    /// 请求手机开始投屏
+    MirrorReq,
+    /// 通知手机停止投屏
+    MirrorStop,
+    /// 电脑键鼠事件（JSON）发给手机
+    Input(String),
 }
 
 impl App {
@@ -349,6 +375,11 @@ impl App {
             id_hover: AtomicIsize::new(0),
             search: Mutex::new(String::new()),
             search_hwnd: AtomicIsize::new(0),
+            mirror_state: AtomicIsize::new(0),
+            mirror_frame: Mutex::new(None),
+            mirror_dib: Mutex::new(None),
+            mirror_down: Mutex::new(None),
+            mirror_ver: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -952,16 +983,111 @@ impl App {
         std::fs::rename(path, &dst).is_ok()
     }
 
+    // ---- 投屏 / 远程控制 ----
+
+    pub fn mirror_state(&self) -> isize {
+        self.mirror_state.load(Ordering::Relaxed)
+    }
+
+    pub fn mirror_dims(&self) -> Option<(u32, u32)> {
+        let g = self.mirror_frame.lock().unwrap();
+        g.as_ref().map(|f| (f.w, f.h))
+    }
+
+    /// 请求手机开始投屏（发送通道不在或手机没连时返回 false）。
+    pub fn mirror_request(&self) -> bool {
+        let tx = self.sender.lock().unwrap().clone();
+        match tx {
+            Some(tx) if tx.send(Outgoing::MirrorReq).is_ok() => {
+                self.mirror_state.store(1, Ordering::Relaxed);
+                self.set_hint("已请手机授权投屏，请在手机通知栏点「电脑请求…」并允许录屏");
+                true
+            }
+            _ => {
+                self.set_hint("手机还没连上，连上后再点投屏");
+                false
+            }
+        }
+    }
+
+    /// 停止投屏（同时通知手机）；本地立刻回到空闲。
+    pub fn mirror_stop(&self) {
+        let tx = self.sender.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(Outgoing::MirrorStop);
+        }
+        self.mirror_state.store(0, Ordering::Relaxed);
+        self.clear_mirror_frame();
+    }
+
+    fn clear_mirror_frame(&self) {
+        *self.mirror_frame.lock().unwrap() = None;
+        let old = self.mirror_dib.lock().unwrap().take();
+        if let Some((_, bmp)) = old {
+            unsafe { bmp.destroy() };
+        }
+    }
+
+    pub fn send_input(&self, json: &str) {
+        let tx = self.sender.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(Outgoing::Input(json.to_string()));
+        }
+    }
+
+    /// 手机投屏流开始了（网络线程调用）。
+    pub fn mirror_started(&self) {
+        self.mirror_state.store(2, Ordering::Relaxed);
+        self.clear_mirror_frame();
+        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
+        }
+    }
+
+    /// 新的一帧解码完成（网络线程调用）：只有仍在投屏状态才收。
+    pub fn mirror_frame(&self, w: u32, h: u32, rgba: Vec<u8>) {
+        if self.mirror_state() != 2 {
+            return;
+        }
+        self.mirror_ver.fetch_add(1, Ordering::Relaxed);
+        *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, rgba });
+        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
+        }
+    }
+
+    /// 手机侧结束投屏 / 流断开（网络线程调用）。
+    pub fn mirror_ended(&self) {
+        if self.mirror_state() != 0 {
+            self.mirror_state.store(0, Ordering::Relaxed);
+            self.set_hint("投屏已结束");
+            let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
+            if !hwnd.is_null() {
+                unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
+            }
+        }
+    }
+
     /// 翻到条目页 / 日志页；两页共用一块列表区，只换数据源。
     pub fn set_page(&self, page: isize) {
+        let prev = self.page();
+        if prev == 2 && page != 2 {
+            self.mirror_stop();
+        }
         self.page.store(page, Ordering::Relaxed);
         self.scroll.store(0, Ordering::Relaxed);
         self.hover.store(-1, Ordering::Relaxed);
         let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe {
+                layout_search(hwnd, self);
                 refresh_rows(self, hwnd);
                 InvalidateRect(hwnd, ptr::null(), 0);
+                if page == 2 {
+                    SetFocus(hwnd);
+                }
             }
         }
     }
@@ -1203,6 +1329,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_APP_MIRROR => {
+            if is_hist {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
         WM_PAINT => {
             if is_hist {
                 paint(hwnd, &*app);
@@ -1215,6 +1347,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             if is_hist {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                if (*app).page() == 2 {
+                    if (*app).mirror_state() == 2 {
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let mut pt = POINT {
+                            x: (((lp & 0xFFFF) as i16) as i32),
+                            y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                        };
+                        ScreenToClient(hwnd, &mut pt);
+                        let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                        let vw = (vid.right - vid.left).max(1) as f32;
+                        let vh = (vid.bottom - vid.top).max(1) as f32;
+                        let nx = ((pt.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
+                        let ny = ((pt.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
+                        // 滚轮向上 = 内容往上看（dir=up）；向下 = 往下翻
+                        let dir = if delta > 0 { "up" } else { "down" };
+                        (*app).send_input(&format!(
+                            "{{\"op\":\"scroll\",\"x\":{nx:.4},\"y\":{ny:.4},\"dir\":\"{dir}\"}}"
+                        ));
+                    }
+                    return 0;
+                }
                 if (*app).preview_open() {
                     // 预览面板开着：滚轮不做别的，免得列表在背后偷偷滚
                 } else if (*app).fail_open() {
@@ -1229,6 +1383,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_MOUSEMOVE => {
+            if is_hist && (*app).page() == 2 {
+                // 投屏页不需要列表 hover；拖动过程也不重绘画面
+                return 0;
+            }
             if is_hist
                 && ((*app).detail_text().is_some() || (*app).preview_open() || (*app).fail_open())
             {
@@ -1288,7 +1446,100 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_LBUTTONDOWN => {
+            if is_hist && (*app).page() == 2 && (*app).mirror_state() == 2 {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let pt = POINT {
+                    x: (((lp & 0xFFFF) as i16) as i32),
+                    y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                };
+                let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                if hit(&vid, pt) {
+                    *(*app).mirror_down.lock().unwrap() = Some((pt, Instant::now()));
+                    SetCapture(hwnd);
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            if is_hist && (*app).page() == 2 && (*app).mirror_state() == 2 {
+                // 右键 = 返回键
+                (*app).send_input("{\"op\":\"key\",\"k\":\"back\"}");
+            }
+            0
+        }
         WM_LBUTTONUP => {
+            if is_hist && (*app).page() == 2 {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let pt = POINT {
+                    x: (((lp & 0xFFFF) as i16) as i32),
+                    y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                };
+                let state = (*app).mirror_state();
+                // 标题栏胶囊：再点「投屏」= 退出回条目页；点「日志」= 退出并进日志页
+                if hit(&mirror_chip_rect(rc.right), pt) {
+                    (*app).set_page(0);
+                    return 0;
+                }
+                if hit(&log_chip_rect(rc.right), pt) {
+                    (*app).set_page(1);
+                    return 0;
+                }
+                if hit(&id_chip_rect(rc.right), pt) {
+                    let id = (*app).self_id();
+                    if !id.is_empty() && write_clipboard(&id) {
+                        (*app).set_hint(&format!("已复制本机 ID · {}", &id[..8.min(id.len())]));
+                    }
+                    return 0;
+                }
+                if state == 2 {
+                    // 先收尾拖动/点按（有按下记录）
+                    if let Some((down, t0)) = (*app).mirror_down.lock().unwrap().take() {
+                        ReleaseCapture();
+                        let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                        let dx = (pt.x - down.x) as i64;
+                        let dy = (pt.y - down.y) as i64;
+                        if dx * dx + dy * dy < 100 {
+                            // 点按（<10px）
+                            (*app).send_input(&mirror_json_xy("tap", &vid, down));
+                        } else {
+                            let ms = (t0.elapsed().as_millis() as i64).clamp(120, 800);
+                            let vw = (vid.right - vid.left).max(1) as f32;
+                            let vh = (vid.bottom - vid.top).max(1) as f32;
+                            let x1 = ((down.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
+                            let y1 = ((down.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
+                            let x2 = ((pt.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
+                            let y2 = ((pt.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
+                            (*app).send_input(&format!(
+                                "{{\"op\":\"drag\",\"x1\":{x1:.4},\"y1\":{y1:.4},\"x2\":{x2:.4},\"y2\":{y2:.4},\"ms\":{ms}}}"
+                            ));
+                        }
+                        return 0;
+                    }
+                    if hit(&mirror_stop_rect(rc.right, rc.bottom), pt) {
+                        (*app).mirror_stop();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                        return 0;
+                    }
+                    return 0;
+                }
+                if hit(&mirror_btn_rect(rc.right, rc.bottom), pt) {
+                    if state == 0 {
+                        let connected = (*app).link.lock().unwrap().connected;
+                        if connected {
+                            (*app).mirror_request();
+                        } else {
+                            (*app).set_hint("手机还没连上，连上后再点开始投屏");
+                        }
+                    } else if state == 1 {
+                        (*app).mirror_stop();
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
             if is_hist {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -1331,6 +1582,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if hit(&log_chip_rect(rc.right), pt) {
                     let next = if (*app).page() == 0 { 1 } else { 0 };
                     (*app).set_page(next);
+                } else if hit(&mirror_chip_rect(rc.right), pt) {
+                    (*app).set_page(2);
+                    let connected = (*app).link.lock().unwrap().connected;
+                    if connected {
+                        (*app).mirror_request();
+                    } else {
+                        (*app).set_hint("手机还没连上，连上后在投屏页点开始投屏");
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 } else {
                     let idx = row_at(&*app, rc.right, pt);
                     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
@@ -1367,6 +1627,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN => {
             if is_hist && !app.is_null() {
+                if (*app).page() == 2 {
+                    let state = (*app).mirror_state();
+                    if wp == VK_ESCAPE as usize {
+                        if state == 2 {
+                            (*app).mirror_stop();
+                        } else {
+                            (*app).set_page(0);
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if state == 2 {
+                        match wp {
+                            x if x == VK_RETURN as usize => {
+                                (*app).send_input("{\"op\":\"key\",\"k\":\"enter\"}");
+                            }
+                            x if x == VK_BACK as usize => {
+                                (*app).send_input("{\"op\":\"key\",\"k\":\"del\"}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    return 0;
+                }
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 if wp == VK_V as usize && ctrl {
                     // 焦点在哪都行，Ctrl+V 直接发剪贴板里的文本或图片
@@ -1392,6 +1674,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             0
+        }
+        WM_CHAR => {
+            if is_hist && !app.is_null() && (*app).page() == 2 {
+                if (*app).mirror_state() == 2 {
+                    let code = wp as u32;
+                    if code >= 0x20 && code != 0x7f {
+                        if let Some(ch) = char::from_u32(code) {
+                            let json = serde_json::json!({"op": "text", "t": ch.to_string()}).to_string();
+                            (*app).send_input(&json);
+                        }
+                    }
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CTLCOLOREDIT => {
             // EDIT 子控件（搜索框）的字色/底色跟着暗色主题走
@@ -1694,6 +1991,83 @@ fn detail_body(panel: RECT) -> RECT {
     }
 }
 
+/// 标题行「投屏」胶囊：本机 ID 左边。
+fn mirror_chip_rect(width: i32) -> RECT {
+    let id = id_chip_rect(width);
+    RECT {
+        left: id.left - 10 - 56,
+        top: 18,
+        right: id.left - 10,
+        bottom: 46,
+    }
+}
+
+/// 投屏页内容区（标题行以下到底部）。
+fn mirror_area(width: i32, height: i32) -> RECT {
+    RECT {
+        left: 16,
+        top: 84,
+        right: width - 16,
+        bottom: height - 12,
+    }
+}
+
+/// 投屏页底部那枚主按钮（开始投屏 / 取消请求 / 停止投屏共用同一位置）。
+fn mirror_btn_rect(width: i32, height: i32) -> RECT {
+    let r = mirror_area(width, height);
+    let bw = 124;
+    let bh = 36;
+    RECT {
+        left: r.left + (r.right - r.left - bw) / 2,
+        top: r.bottom - 22 - bh,
+        right: r.left + (r.right - r.left - bw) / 2 + bw,
+        bottom: r.bottom - 22,
+    }
+}
+
+/// 投屏页「停止」小按钮（投屏中放右下角）。
+fn mirror_stop_rect(width: i32, height: i32) -> RECT {
+    let r = mirror_area(width, height);
+    RECT {
+        left: r.right - 16 - 88,
+        top: r.bottom - 12 - 28,
+        right: r.right - 16,
+        bottom: r.bottom - 12,
+    }
+}
+
+/// 投屏画面在内容区里等比居中的矩形（也是键鼠坐标归一化的参照系）。
+fn mirror_video_rect(app: &App, width: i32, height: i32) -> RECT {
+    let area = mirror_area(width, height);
+    let (fw, fh) = match app.mirror_dims() {
+        Some(d) if d.0 > 0 && d.1 > 0 => (d.0 as i64, d.1 as i64),
+        _ => return area,
+    };
+    let aw = (area.right - area.left) as i64;
+    let ah = (area.bottom - area.top - 40).max(40) as i64;
+    let (dw, dh) = if fw * ah <= fh * aw {
+        (fw * ah / fh, ah)
+    } else {
+        (aw, fh * aw / fw)
+    };
+    let dx = area.left as i64 + (aw - dw) / 2;
+    let dy = area.top as i64 + (ah - dh) / 2;
+    RECT {
+        left: dx as i32,
+        top: dy as i32,
+        right: (dx + dw) as i32,
+        bottom: (dy + dh) as i32,
+    }
+}
+
+fn mirror_json_xy(op: &str, vid: &RECT, pt: POINT) -> String {
+    let vw = (vid.right - vid.left).max(1) as f32;
+    let vh = (vid.bottom - vid.top).max(1) as f32;
+    let nx = ((pt.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
+    let ny = ((pt.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
+    format!("{{\"op\":\"{op}\",\"x\":{nx:.4},\"y\":{ny:.4}}}")
+}
+
 /// 标题行最左边那枚「本机 ID」：显示短 id，点击复制完整 64 位。
 fn id_chip_rect(width: i32) -> RECT {
     RECT {
@@ -1772,6 +2146,8 @@ unsafe fn layout_search(hwnd: HWND, app: &App) {
     if h.is_null() {
         return;
     }
+    // 投屏页整块区域都是画面/按钮，搜索框收起来免得盖在上面还抢键盘焦点
+    ShowWindow(h, if app.page() == 2 { SW_HIDE } else { SW_SHOW });
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
     let f = search_frame_rect(rc.right);
@@ -1902,7 +2278,7 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         RECT {
             left: 16,
             top: 8,
-            right: w - 320,
+            right: w - 400,
             bottom: 44,
         },
         title_font(),
@@ -1933,7 +2309,7 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         RECT {
             left: 18,
             top: 44,
-            right: w - 320,
+            right: w - 400,
             bottom: 72,
         },
         small_font(),
@@ -1947,9 +2323,9 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         hdc,
         &format!("构建 {BUILD_STAMP}"),
         RECT {
-            left: (w - 320 - 240).max(18),
+            left: (w - 400 - 240).max(18),
             top: 44,
-            right: w - 320,
+            right: w - 400,
             bottom: 72,
         },
         small_font(),
@@ -2033,6 +2409,31 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
         fg,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
+
+    // 投屏入口：点开进入投屏页（手机画面 + 键鼠控制）；投屏中显示琥珀色
+    let on_mirror = app.page() == 2;
+    let mr = mirror_chip_rect(w);
+    fill_round(
+        hdc,
+        mr,
+        if on_mirror { 0x0033_668A } else { C_PANEL },
+        if on_mirror { C_AMBER } else { C_BORDER },
+        14,
+    );
+    text_in(
+        hdc,
+        if app.mirror_state() == 2 { "投屏中" } else { "投屏" },
+        mr,
+        small_font(),
+        if on_mirror { C_AMBER } else { C_DIM },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    // 投屏页独占整块内容区：不画发送卡片 / 设备行 / 搜索 / 列表
+    if on_mirror {
+        draw_mirror(hdc, app, w, h);
+        return;
+    }
 
     // 一整张卡片就是发送入口：点它 = 挑文件，Ctrl+V = 直接粘剪贴板里的文本或图片
     let card = zone_rects(w);
@@ -2396,6 +2797,157 @@ unsafe fn draw_main(hdc: HDC, app: &App, w: i32, h: i32) {
 }
 
 /// 图片预览：大图铺满面板、等比贴合；底部「复制」「打开目录」「关闭」。
+/// 投屏页：空闲时给说明 + 「开始投屏」；等授权时提示去手机点通知；投屏中画画面并接收键鼠。
+unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
+    let area = mirror_area(w, h);
+    fill_round(hdc, area, C_PANEL, C_BORDER, 10);
+    let state = app.mirror_state();
+    let btn = mirror_btn_rect(w, h);
+
+    if state == 2 {
+        // 画面：帧版本变了就重建 DIB，然后等比贴到画面区
+        let ver = app.mirror_ver.load(Ordering::Relaxed);
+        let mut rebuilt = false;
+        {
+            let frame = app.mirror_frame.lock().unwrap();
+            if let Some(f) = frame.as_ref() {
+                let mut cache = app.mirror_dib.lock().unwrap();
+                let stale = match cache.as_ref() {
+                    Some((v, _)) => *v != ver,
+                    None => true,
+                };
+                if stale {
+                    if let Some((_, old)) = cache.take() {
+                        old.destroy();
+                    }
+                    let bmp = clipimg::Bitmap {
+                        rgba: f.rgba.clone(),
+                        w: f.w,
+                        h: f.h,
+                    };
+                    if let Some(dib) = clipimg::dib_from_rgba(&bmp) {
+                        *cache = Some((ver, dib));
+                        rebuilt = true;
+                    }
+                }
+            }
+        }
+        let _ = rebuilt;
+        let vid = mirror_video_rect(app, w, h);
+        let cache = app.mirror_dib.lock().unwrap();
+        if let Some((_, dib)) = cache.as_ref() {
+            clipimg::draw_thumb(hdc, dib, vid);
+        }
+        drop(cache);
+
+        // 底部提示 + 「停止投屏」
+        text_in(
+            hdc,
+            "左键=点按 · 拖拽=滑动 · 右键=返回 · 滚轮=滚动 · 键盘=输入",
+            RECT {
+                left: area.left + 16,
+                top: area.bottom - 40,
+                right: area.right - 112,
+                bottom: area.bottom - 12,
+            },
+            small_font(),
+            C_FAINT,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        let stop = mirror_stop_rect(w, h);
+        fill_round(hdc, stop, 0x0023_1B14, 0x005B_765A, 6);
+        text_in(
+            hdc,
+            "停止投屏",
+            stop,
+            small_font(),
+            C_AMBER,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        return;
+    }
+
+    // 空闲 / 等待授权：居中说明 + 主按钮
+    let cx = area.left + (area.right - area.left) / 2;
+    let title = if state == 1 {
+        "等待手机授权投屏…"
+    } else {
+        "投屏到电脑"
+    };
+    text_in(
+        hdc,
+        title,
+        RECT {
+            left: area.left + 20,
+            top: area.top + 70,
+            right: area.right - 20,
+            bottom: area.top + 112,
+        },
+        title_font(),
+        C_INK,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    let desc = if state == 1 {
+        vec![
+            "已向手机发出请求：在手机通知栏点「电脑请求查看 / 控制手机屏幕」",
+            "并在系统弹框里允许录屏；首次还需要在手机设置里开启 ClipBridge 的无障碍服务",
+        ]
+    } else {
+        vec![
+            "点「开始投屏」后，手机会收到通知；在手机上点开并允许录屏即可",
+            "电脑端可用键鼠操作：左键点按、拖拽滑动、右键返回、滚轮滚动、键盘输入文字",
+            "手机需在「投屏到电脑」入口或通知里授权录屏，并开启无障碍服务用于点击/输入",
+        ]
+    };
+    for (i, line) in desc.iter().enumerate() {
+        text_in(
+            hdc,
+            line,
+            RECT {
+                left: area.left + 30,
+                top: area.top + 128 + i as i32 * 26,
+                right: area.right - 30,
+                bottom: area.top + 128 + i as i32 * 26 + 24,
+            },
+            small_font(),
+            C_DIM,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+    }
+    let _ = cx;
+    let label = if state == 1 { "取消请求" } else { "开始投屏" };
+    let connected = app.link.lock().unwrap().connected;
+    let enabled = state == 1 || connected;
+    if enabled {
+        fill_round(hdc, btn, 0x0033_668A, C_AMBER, 8);
+    } else {
+        fill_round(hdc, btn, C_SUNK, C_BORDER, 8);
+    }
+    text_in(
+        hdc,
+        label,
+        btn,
+        small_font(),
+        if enabled { C_AMBER } else { C_FAINT },
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    if !connected && state == 0 {
+        text_in(
+            hdc,
+            "手机端 ClipBridge 还没连上",
+            RECT {
+                left: area.left + 20,
+                top: btn.bottom + 8,
+                right: area.right - 20,
+                bottom: btn.bottom + 32,
+            },
+            small_font(),
+            C_FAINT,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+    }
+}
+
 unsafe fn draw_preview(hdc: HDC, p: &Preview, w: i32, h: i32) {
     let panel = preview_rect(w, h);
     let shadow = RECT {

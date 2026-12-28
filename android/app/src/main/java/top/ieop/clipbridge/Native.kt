@@ -61,6 +61,15 @@ object Native {
 
     /** 这台电脑现在是否可达。会阻塞（最多 3 秒），只在 Dispatchers.IO 里调。 */
     external fun nativePeerOnline(id: String): Boolean
+
+    /** 开启投屏发送流（先写 MSG_MIRROR_START，记下画面尺寸）。 */
+    external fun nativeSendMirrorStart(w: Int, h: Int): Boolean
+
+    /** 写一帧 JPEG 投屏画面；返回 false 表示流断了，采集应立刻停。 */
+    external fun nativeSendMirrorFrame(jpeg: ByteArray): Boolean
+
+    /** 结束投屏流。 */
+    external fun nativeSendMirrorEnd()
 }
 
 /** Rust 侧通过 JNI 回调这些方法，方法名与签名必须保持一致。 */
@@ -91,4 +100,13 @@ interface BridgeListener {
      * 不会出现「甲的名字记到乙头上」。
      */
     fun onPeerName(id: String, name: String) {}
+
+    /** 电脑请求投屏（通知栏/前台提示用户点开授权录屏）。 */
+    fun onMirrorRequest() {}
+
+    /** 电脑要求停止投屏。 */
+    fun onMirrorStop() {}
+
+    /** 电脑键鼠事件（JSON）：left/tap/drag 归一化坐标、scroll、key、text。 */
+    fun onMirrorInput(json: String) {}
 }

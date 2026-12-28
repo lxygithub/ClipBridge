@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -56,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -72,12 +74,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.graphics.asImageBitmap
@@ -318,10 +323,52 @@ class MainActivity : ComponentActivity() {
     private val notifPerm =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    /** 录屏授权结果：允许就把结果交给 SyncService 带 mediaProjection 类型起前台并开始推流。 */
+    private val mirrorConsent =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+            val data = res.data
+            if (res.resultCode == RESULT_OK && data != null) {
+                SyncService.startMirror(this, res.resultCode, data)
+                toast(this, "已开始投屏到电脑")
+            } else {
+                toast(this, "未允许录屏，投屏已取消")
+            }
+        }
+
+    /** 弹系统「是否允许 ClipBridge 录制/投射屏幕」授权框（Android 14 每次投屏都要确认一次）。 */
+    fun requestMirrorConsent() {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        if (mpm == null) {
+            toast(this, "这台手机不支持录屏投屏")
+            return
+        }
+        runCatching { mirrorConsent.launch(mpm.createScreenCaptureIntent()) }
+            .onFailure { toast(this, "打不开录屏授权框：${it.message}") }
+    }
+
+    private fun handleMirrorIntent(intent: Intent?) {
+        val action = intent?.action
+        if (action == ACTION_MIRROR_CONSENT || intent?.getBooleanExtra(EXTRA_MIRROR, false) == true) {
+            intent.action = null
+            intent.removeExtra(EXTRA_MIRROR)
+            Handler(Looper.getMainLooper()).post {
+                runCatching { Native.nativeSetForeground(true) }
+                requestMirrorConsent()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMirrorIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         Notifier.ensureChannels(this)
+        handleMirrorIntent(intent)
         // M4：把上次的历史读回时间线（最多 200 条）
         BridgeState.attach(this)
         FailedSends.attach(this)
@@ -424,6 +471,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val ACTION_MIRROR_CONSENT = "top.ieop.clipbridge.MIRROR_CONSENT"
+        const val EXTRA_MIRROR = "mirror"
         /** 两次「进前台就重建会话」之间的最小间隔 */
         const val RECOVER_GAP_MS = 15_000L
 
@@ -1873,6 +1922,54 @@ private fun SettingsDialog(
                         Text("名字、在线状态、切换连接", color = Palette.faint, fontSize = 9.sp)
                     }
                     Text("管理 ›", color = Palette.teal, fontSize = 11.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                val act = LocalContext.current as? MainActivity
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Palette.void, RoundedCornerShape(4.dp))
+                        .border(1.dp, Palette.border, RoundedCornerShape(4.dp))
+                        .clickable { act?.requestMirrorConsent() }
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("投屏到电脑", color = Palette.ink, fontSize = 13.sp)
+                        Text("在电脑端「投屏」页用键鼠操作本机；点这里允许录屏", color = Palette.faint, fontSize = 9.sp)
+                    }
+                    Text("开始 ›", color = Palette.teal, fontSize = 11.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                val ctxA = LocalContext.current
+                val owner = LocalLifecycleOwner.current
+                var a11yOn by remember { mutableStateOf(MirrorA11yService.isEnabled(ctxA)) }
+                DisposableEffect(owner) {
+                    val obs = LifecycleEventObserver { _, e ->
+                        if (e == Lifecycle.Event.ON_RESUME) a11yOn = MirrorA11yService.isEnabled(ctxA)
+                    }
+                    owner.lifecycle.addObserver(obs)
+                    onDispose { owner.lifecycle.removeObserver(obs) }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            runCatching {
+                                ctxA.startActivity(
+                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (a11yOn) "远程控制（无障碍）· 已开启" else "远程控制（无障碍）· 未开启，点这里去开启 ClipBridge",
+                        color = if (a11yOn) Palette.teal else Palette.amber,
+                        fontSize = 10.sp
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(

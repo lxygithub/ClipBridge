@@ -623,6 +623,29 @@ async fn serve_net(
             let mut img_seq = store.last_seq();
             while let Some(msg) = rx.recv().await {
                 let (seq, text, image) = match msg {
+                    ui::Outgoing::MirrorReq | ui::Outgoing::MirrorStop | ui::Outgoing::Input(_) => {
+                        let (ty, payload): (u8, Vec<u8>) = match msg {
+                            ui::Outgoing::MirrorReq => (protocol::MSG_MIRROR_REQ, Vec::new()),
+                            ui::Outgoing::MirrorStop => (protocol::MSG_MIRROR_STOP, Vec::new()),
+                            ui::Outgoing::Input(s) => (protocol::MSG_INPUT, s.into_bytes()),
+                            _ => unreachable!(),
+                        };
+                        let conns = target_conns(&peers, &app).await;
+                        for conn in conns {
+                            let payload = payload.clone();
+                            tokio::spawn(async move {
+                                if let Ok((mut send, _r)) = conn.open_bi().await {
+                                    if let Err(err) =
+                                        protocol::write_frame(&mut send, ty, &payload).await
+                                    {
+                                        eprintln!("[mirror] send {ty:#04x}: {err:#}");
+                                    }
+                                    let _ = send.finish();
+                                }
+                            });
+                        }
+                        continue;
+                    }
                     ui::Outgoing::Text(text) => {
                         let seq = match store.push(&text) {
                             Ok(seq) => seq,
@@ -1015,6 +1038,40 @@ async fn handle_conn(
                 }
                 protocol::MSG_PING => {
                     let _ = protocol::write_frame(&mut send, protocol::MSG_PING, b"").await;
+                    let _ = send.finish();
+                }
+                protocol::MSG_MIRROR_START => {
+                    // "宽|高"：后面同一条 bi 流持续来 MSG_MIRROR_FRAME（JPEG），直到 END/流断
+                    let body = String::from_utf8_lossy(&payload);
+                    let mut it = body.split('|');
+                    let w = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let h = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                        eprintln!("[mirror] bad start {body}");
+                        return;
+                    }
+                    println!("[mirror] start {w}x{h}");
+                    app.mirror_started();
+                    let t0 = std::time::Instant::now();
+                    let mut frames = 0u64;
+                    while let Ok(Some((ty, payload))) = protocol::read_frame(&mut recv).await {
+                        match ty {
+                            protocol::MSG_MIRROR_FRAME => {
+                                if payload.len() > 2 * 1024 * 1024 {
+                                    continue;
+                                }
+                                if let Some(bmp) = clipimg::decode_any(&payload) {
+                                    frames += 1;
+                                    app.mirror_frame(bmp.w, bmp.h, bmp.rgba);
+                                }
+                            }
+                            protocol::MSG_MIRROR_END => break,
+                            _ => {}
+                        }
+                    }
+                    let secs = t0.elapsed().as_secs_f32().max(0.001);
+                    println!("[mirror] end {frames} frames in {secs:.1}s ({:.1} fps)", frames as f32 / secs);
+                    app.mirror_ended();
                     let _ = send.finish();
                 }
                 other => eprintln!("[conn] unsupported type {other:#04x}"),

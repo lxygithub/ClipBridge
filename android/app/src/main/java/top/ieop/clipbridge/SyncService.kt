@@ -145,7 +145,42 @@ class SyncService : Service(), BridgeListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 必须第一时间 startForeground，否则 5s 内会被系统判 ANR/崩溃
-        startForeground(Notifier.FG_ID, Notifier.serviceNotification(this, BridgeState.state.value))
+        if (intent?.action == ACTION_START_MIRROR) {
+            // 用户刚同意录屏：带 mediaProjection 类型切前台（Android 14 要求先有该类型 FGS 才能取 MediaProjection）
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        Notifier.FG_ID,
+                        Notifier.serviceNotification(this, BridgeState.state.value),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    )
+                } else {
+                    startForeground(Notifier.FG_ID, Notifier.serviceNotification(this, BridgeState.state.value))
+                }
+            }
+            val code = intent.getIntExtra(EXTRA_MIRROR_CODE, 0)
+            val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(EXTRA_MIRROR_DATA, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(EXTRA_MIRROR_DATA)
+            }
+            if (data == null) {
+                Log.w(TAG, "mirror start without consent data")
+                return START_STICKY
+            }
+            Notifier.cancelMirrorRequest(this)
+            MirrorProjection.start(this, code, data)
+            Notifier.showMirrorRunning(this)
+        } else {
+            startForeground(Notifier.FG_ID, Notifier.serviceNotification(this, BridgeState.state.value))
+        }
+
+        if (intent?.action == ACTION_STOP_MIRROR) {
+            MirrorProjection.stop(this)
+            return START_STICKY
+        }
 
         if (intent?.action == Prefs.ACTION_STOP) {
             Native.nativeStop()
@@ -179,6 +214,7 @@ class SyncService : Service(), BridgeListener {
 
         val prefs = Prefs(this)
         if (!prefs.isConfigured) {
+            if (MirrorProjection.isRunning) return START_STICKY
             Log.w(TAG, "no peer configured, service stops")
             stopSelf()
             return START_NOT_STICKY
@@ -344,6 +380,18 @@ class SyncService : Service(), BridgeListener {
         else Notifier.updateFileProgress(this, name, done, total)
     }
 
+    override fun onMirrorRequest() {
+        Notifier.showMirrorRequest(this)
+    }
+
+    override fun onMirrorStop() {
+        MirrorProjection.stop(this)
+    }
+
+    override fun onMirrorInput(json: String) {
+        MirrorA11yService.handleInput(json)
+    }
+
     override fun onFileSent(name: String, ok: Boolean) {
         // 收尾：不管成没成，应用内的进度条都得撤掉
         BridgeState.clearSending()
@@ -367,6 +415,7 @@ class SyncService : Service(), BridgeListener {
         netCallback = null
         watchdog?.interrupt()
         watchdog = null
+        MirrorProjection.stop(this)
         Native.nativeStop()
         started = false
         super.onDestroy()
@@ -383,6 +432,10 @@ class SyncService : Service(), BridgeListener {
         const val ACTION_CANCEL_TRANSFER = "top.ieop.clipbridge.CANCEL_TRANSFER"
         const val ACTION_RESTART = "top.ieop.clipbridge.RESTART"
         const val ACTION_WAKE = "top.ieop.clipbridge.WAKE"
+        const val ACTION_START_MIRROR = "top.ieop.clipbridge.START_MIRROR"
+        const val ACTION_STOP_MIRROR = "top.ieop.clipbridge.STOP_MIRROR"
+        const val EXTRA_MIRROR_CODE = "mirror_code"
+        const val EXTRA_MIRROR_DATA = "mirror_data"
 
         /** 兜底唤醒周期：15 分钟是 AlarmManager 能用的最短周期，再短就是白耗电。 */
         private const val WAKE_INTERVAL_MS = 15L * 60L * 1000L
@@ -418,6 +471,15 @@ class SyncService : Service(), BridgeListener {
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, SyncService::class.java))
+        }
+
+        /** 用户同意录屏后把结果交给服务，由服务带 mediaProjection 类型启动投屏。 */
+        fun startMirror(context: Context, resultCode: Int, data: Intent) {
+            val i = Intent(context, SyncService::class.java)
+                .setAction(ACTION_START_MIRROR)
+                .putExtra(EXTRA_MIRROR_CODE, resultCode)
+                .putExtra(EXTRA_MIRROR_DATA, data)
+            context.startForegroundService(i)
         }
 
         fun stop(context: Context) {

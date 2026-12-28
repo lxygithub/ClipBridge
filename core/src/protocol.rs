@@ -22,6 +22,17 @@ pub const MSG_FILE_CANCEL: u8 = 0x16;
 pub const MSG_FILE_DATA: u8 = 0x17;
 pub const MSG_ACK: u8 = 0x20;
 pub const MSG_PING: u8 = 0x21;
+/// 投屏：电脑 → 手机，请求开始/停止投屏（手机会弹通知，用户点开授权录屏）。
+pub const MSG_MIRROR_REQ: u8 = 0x30;
+pub const MSG_MIRROR_STOP: u8 = 0x31;
+/// 投屏流首帧：`payload` = "<宽>|<高>"；同一条 bi 流后面紧跟若干 MSG_MIRROR_FRAME。
+pub const MSG_MIRROR_START: u8 = 0x32;
+/// 投屏帧：payload = 单张 JPEG 字节。
+pub const MSG_MIRROR_FRAME: u8 = 0x33;
+/// 手机 → 电脑：投屏结束（用户主动停、或系统收回录屏权限）。
+pub const MSG_MIRROR_END: u8 = 0x34;
+/// 电脑 → 手机：键鼠事件，payload 为 JSON（坐标已归一化到 0..1）。
+pub const MSG_INPUT: u8 = 0x40;
 
 /// 单帧上限，防止恶意/异常 payload 撑爆内存（比 2GB 文件上限小得多，因为大文件走独立流）。
 const MAX_FRAME: usize = 16 * 1024 * 1024;

@@ -6,4 +6,5 @@
     <string name="shortcut_clip_long">发送剪贴板到电脑</string>
     <string name="shortcut_file_short">发文件</string>
     <string name="shortcut_file_long">发送文件到电脑</string>
+    <string name="a11y_desc">让已配对的电脑通过键鼠点按、滑动并输入文字来操作本机。只在投屏时使用，不收集其他内容。</string>
 </resources>

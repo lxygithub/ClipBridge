@@ -15,7 +15,7 @@ use clipbridge_core::{net, protocol, transfer, ALPN};
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, TransportAddr};
 use jni::objects::{GlobalRef, JByteArray, JObject, JString, JValue};
-use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use tokio::runtime::Runtime;
 
@@ -101,6 +101,8 @@ struct Session {
     outgoing: Mutex<std::collections::HashMap<String, String>>,
     /// 正在接收的传输：id + 控制位，供「取消」按钮踩刹车
     recv_flags: Mutex<Option<(String, Arc<transfer::TransferFlags>)>>,
+    /// 投屏发送流（手机 → 电脑）：START 之后复用同一条 bi 流持续写 FRAME
+    mirror_tx: Mutex<Option<iroh::endpoint::SendStream>>,
 }
 
 impl Session {
@@ -272,6 +274,44 @@ impl Session {
             "onFileSent",
             "(Ljava/lang/String;Z)V",
             &[JValue::Object(&JObject::from(n)), JValue::Bool(ok as u8)],
+        );
+    }
+
+    /// 电脑请求投屏：Kotlin 侧弹通知，等用户点开并同意录屏。
+    fn notify_mirror_request(&self) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.call_method(self.cb.as_obj(), "onMirrorRequest", "()V", &[]);
+    }
+
+    fn notify_mirror_stop(&self) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.call_method(self.cb.as_obj(), "onMirrorStop", "()V", &[]);
+    }
+
+    /// 电脑键鼠事件（JSON 字符串）：交给无障碍服务注入手势/文本。
+    fn notify_input(&self, json: &str) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let Ok(s) = env.new_string(json) else { return };
+        let _ = env.call_method(
+            self.cb.as_obj(),
+            "onMirrorInput",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(s))],
         );
     }
 
@@ -723,6 +763,19 @@ async fn pump_conn(sess: Arc<Session>, conn: Connection) {
                     let _ = protocol::write_frame(&mut send, protocol::MSG_PING, b"").await;
                     let _ = send.finish();
                 }
+                protocol::MSG_MIRROR_REQ => {
+                    sess.notify_mirror_request();
+                    let _ = send.finish();
+                }
+                protocol::MSG_MIRROR_STOP => {
+                    sess.notify_mirror_stop();
+                    let _ = send.finish();
+                }
+                protocol::MSG_INPUT => {
+                    let body = String::from_utf8_lossy(&payload).to_string();
+                    sess.notify_input(&body);
+                    let _ = send.finish();
+                }
                 protocol::MSG_FILE_OFFER => match serde_json::from_slice::<transfer::Offer>(&payload) {
                     Ok(offer) => {
                         let name = transfer::safe_name(&offer.name);
@@ -932,6 +985,59 @@ async fn supervise(sess: Arc<Session>) {
 }
 
 impl Session {
+    /// 开一条新 bi 流写 MSG_MIRROR_START（"宽|高"），流留在 mirror_tx 里给后续帧复用。
+    fn mirror_begin(&self, w: u32, h: u32) -> bool {
+        rt().block_on(async {
+            let conn = { self.conn.lock().unwrap().clone() };
+            let Some(conn) = conn else { return false };
+            let Ok((mut send, _recv)) = conn.open_bi().await else { return false };
+            let payload = format!("{w}|{h}");
+            if protocol::write_frame(&mut send, protocol::MSG_MIRROR_START, payload.as_bytes())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            *self.mirror_tx.lock().unwrap() = Some(send);
+            true
+        })
+    }
+
+    /// 往当前投屏流写一帧 JPEG；写失败就丢掉这条流，调用方停止采集。
+    fn mirror_frame(&self, jpeg: Vec<u8>) -> bool {
+        let mut guard = self.mirror_tx.lock().unwrap();
+        let Some(mut send) = guard.take() else { return false };
+        let ok = rt().block_on(async {
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                protocol::write_frame(&mut send, protocol::MSG_MIRROR_FRAME, &jpeg),
+            )
+            .await
+            {
+                Ok(Ok(())) => true,
+                _ => false,
+            }
+        });
+        if ok {
+            *guard = Some(send);
+            true
+        } else {
+            let _ = rt().block_on(async { send.finish() });
+            false
+        }
+    }
+
+    /// 收尾：写 MSG_MIRROR_END 并结束流。
+    fn mirror_end(&self) {
+        let stream = self.mirror_tx.lock().unwrap().take();
+        if let Some(mut send) = stream {
+            let _ = rt().block_on(async {
+                let _ = protocol::write_frame(&mut send, protocol::MSG_MIRROR_END, b"").await;
+                let _ = send.finish();
+            });
+        }
+    }
+
     /// 发一条文本到 PC；没连接就先拨一次。返回是否收到 ACK。
     fn push_text(&self, text: &str) -> bool {
         let sess_rt = rt();
@@ -1206,6 +1312,9 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStart(
     // 代号先 +1：老会话哪怕还有线程在跑，它的回调也会因为代号过气而全部失效。
     let gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(old) = slot().lock().unwrap().take() {
+        if let Some(mut ms) = old.mirror_tx.lock().unwrap().take() {
+            let _ = rt().block_on(async { ms.finish() });
+        }
         let old_conn = old.conn.lock().unwrap().take();
         let ep = old.ep.clone();
         rt().block_on(async move {
@@ -1249,6 +1358,7 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStart(
         pending: Mutex::new(std::collections::HashMap::new()),
         outgoing: Mutex::new(std::collections::HashMap::new()),
         recv_flags: Mutex::new(None),
+        mirror_tx: Mutex::new(None),
     });
 
     *slot().lock().unwrap() = Some(Arc::clone(&sess));
@@ -1330,6 +1440,9 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeStop(
     // 代号 +1：这条会话的回调从此一律失效，UI 不会被它写回「未连接」。
     SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     if let Some(old) = slot().lock().unwrap().take() {
+        if let Some(mut ms) = old.mirror_tx.lock().unwrap().take() {
+            let _ = rt().block_on(async { ms.finish() });
+        }
         let old_conn = old.conn.lock().unwrap().take();
         rt().block_on(async move {
             if let Some(c) = old_conn {
@@ -1436,6 +1549,53 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendFile(
     match sess {
         Some(sess) if sess.send_file(&path) => JNI_TRUE,
         _ => JNI_FALSE,
+    }
+}
+
+/// `Native.sendMirrorStart(w, h)`：开启投屏流。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorStart(
+    _env: JNIEnv,
+    _class: JObject,
+    w: jint,
+    h: jint,
+) -> jboolean {
+    let sess = slot().lock().unwrap().clone();
+    match sess {
+        Some(sess) if w > 0 && h > 0 && sess.mirror_begin(w as u32, h as u32) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// `Native.sendMirrorFrame(jpeg)`：写一帧投屏画面。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorFrame(
+    mut env: JNIEnv,
+    _class: JObject,
+    bytes: JByteArray,
+) -> jboolean {
+    let Ok(jpeg) = env.convert_byte_array(&bytes) else {
+        return JNI_FALSE;
+    };
+    if jpeg.is_empty() || jpeg.len() > 2 * 1024 * 1024 {
+        return JNI_FALSE;
+    }
+    let sess = slot().lock().unwrap().clone();
+    match sess {
+        Some(sess) if sess.mirror_frame(jpeg) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+/// `Native.sendMirrorEnd()`：结束投屏流。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorEnd(
+    _env: JNIEnv,
+    _class: JObject,
+) {
+    let sess = slot().lock().unwrap().clone();
+    if let Some(sess) = sess {
+        sess.mirror_end();
     }
 }
 

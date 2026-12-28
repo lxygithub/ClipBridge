@@ -546,6 +546,33 @@ pub unsafe fn make_fit(path: &Path, max: i32) -> Option<(Thumb, u32, u32)> {
     nearest_dib(&flat, tw, th).map(|t| (t, ow, oh))
 }
 
+/// 把整帧 RGBA（投屏帧解码结果）原尺寸塞进一张 DIB，供 draw_thumb 直接 StretchBlt 显示。
+pub unsafe fn dib_from_rgba(src: &Bitmap) -> Option<Thumb> {
+    let (w, h) = (src.w as i32, src.h as i32);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let n = src.w as usize * src.h as usize;
+    if src.rgba.len() < n * 4 {
+        return None;
+    }
+    let (hbmp, dc, bits) = new_dib(w, h)?;
+    for i in 0..n {
+        let s = i * 4;
+        let d = i * 4;
+        *bits.add(d) = src.rgba[s + 2];
+        *bits.add(d + 1) = src.rgba[s + 1];
+        *bits.add(d + 2) = src.rgba[s];
+        *bits.add(d + 3) = 255;
+    }
+    Some(Thumb {
+        hbmp,
+        dc,
+        w,
+        h,
+    })
+}
+
 /// 把缩略图贴到 `box_` 里（等比居中，多余留白）。
 pub unsafe fn draw_thumb(hdc: HDC, thumb: &Thumb, box_: RECT) {
     let bw = box_.right - box_.left;
