@@ -9,6 +9,7 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt,
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     SelectObject, SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_BITFIELDS,
     BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, SRCCOPY,
@@ -605,6 +606,11 @@ pub unsafe fn draw_thumb(hdc: HDC, thumb: &Thumb, box_: RECT) {
         thumb.h,
         SRCCOPY,
     );
+}
+
+/// 1:1 贴图（帧已由解码线程缩放到显示尺寸时使用，比 HALFTONE StretchBlt 快得多）。
+pub unsafe fn blit_thumb_at(hdc: HDC, thumb: &Thumb, x: i32, y: i32) {
+    BitBlt(hdc, x, y, thumb.w, thumb.h, thumb.dc as HDC, 0, 0, SRCCOPY);
 }
 
 /// 只是为了让 `HWND` 的引用不被判成未使用（未来若做拖图入窗要用）。

@@ -1080,10 +1080,40 @@ async fn handle_conn(
                                     return;
                                 }
                             };
-                            while let Ok(payload) = rx.recv() {
-                                for (fw, fh, rgba) in dec.decode(&payload) {
-                                    cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    app_dec.mirror_frame(fw, fh, rgba);
+                            // 低延迟：积压超过几帧时丢弃旧 GOP，从最近的关键帧重新解，
+                            // 否则解码慢于推流时延迟会越积越大（表现为键鼠像慢动作）。
+                            let mut drop_until_key = false;
+                            while let Ok(first) = rx.recv() {
+                                let mut batch = vec![first];
+                                while let Ok(more) = rx.try_recv() {
+                                    batch.push(more);
+                                }
+                                if batch.len() > 4 {
+                                    if let Some(pos) = batch.iter().rposition(|p| h264::is_keyframe(p)) {
+                                        if batch.len() - pos <= 4 {
+                                            batch.drain(0..pos);
+                                            drop_until_key = false;
+                                        } else {
+                                            drop_until_key = true;
+                                            continue;
+                                        }
+                                    } else {
+                                        drop_until_key = true;
+                                        continue;
+                                    }
+                                }
+                                for payload in batch {
+                                    if drop_until_key {
+                                        if h264::is_keyframe(&payload) {
+                                            drop_until_key = false;
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                    for (fw, fh, rgba) in dec.decode(&payload) {
+                                        cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        app_dec.mirror_frame(fw, fh, rgba);
+                                    }
                                 }
                             }
                         });

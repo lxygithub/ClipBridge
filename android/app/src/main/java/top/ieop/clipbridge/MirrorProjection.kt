@@ -24,9 +24,9 @@ import android.view.Surface
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    private const val MAX_LONG_SIDE = 2400
+    private const val MAX_LONG_SIDE = 1920
     private const val FRAME_RATE = 30
-    private const val BITRATE = 8_000_000
+    private const val BITRATE = 6_000_000
 
     private val lock = Any()
     @Volatile private var running = false
@@ -62,8 +62,11 @@ object MirrorProjection {
             val sh = dm.heightPixels
             val longSide = maxOf(sw, sh)
             val scale = if (longSide > MAX_LONG_SIDE) MAX_LONG_SIDE.toFloat() / longSide else 1f
-            val w = (((sw * scale).toInt()) and 0x7ffffffe).coerceAtLeast(2)
-            val h = (((sh * scale).toInt()) and 0x7ffffffe).coerceAtLeast(2)
+            // 宽高按 16 对齐：硬件编码器宏块是 16x16，不对齐时补的零像素(YUV 0,0,0)解码后会变成绿边
+            val rawW = (sw * scale).toInt().coerceAtLeast(16)
+            val rawH = (sh * scale).toInt().coerceAtLeast(16)
+            val w = ((rawW + 15) / 16) * 16
+            val h = ((rawH + 15) / 16) * 16
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(

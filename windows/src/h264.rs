@@ -86,6 +86,11 @@ fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// 是否包含 IDR（NAL type 5）关键帧。
+pub fn is_keyframe(data: &[u8]) -> bool {
+    split_annexb(data).iter().any(|nal| !nal.is_empty() && (nal[0] & 0x1f) == 5)
+}
+
 pub struct Decoder {
     transform: IMFTransform,
     out_type: IMFMediaType,
@@ -93,6 +98,8 @@ pub struct Decoder {
     out_cb_size: u32,
     width: u32,
     height: u32,
+    crop_w: u32,
+    crop_h: u32,
     stride: i32,
     ts: i64,
     configured: bool,
@@ -113,6 +120,8 @@ impl Decoder {
                 out_cb_size: 0,
                 width,
                 height,
+                crop_w: width,
+                crop_h: height,
                 stride: width as i32,
                 ts: 0,
                 configured: false,
@@ -280,8 +289,11 @@ impl Decoder {
             let _ = buf.Unlock();
             return None;
         }
-        let w = self.width as usize;
-        let h = self.height as usize;
+        // 解码器输出尺寸可能被宏块对齐放大（如 1088），按 START 协商尺寸裁掉右侧/底部补零列（否则是绿边）
+        let out_w = self.width.min(self.crop_w).max(1) as usize;
+        let out_h = self.height.min(self.crop_h).max(1) as usize;
+        let w = out_w;
+        let h = out_h;
         let data = std::slice::from_raw_parts(ptr, len as usize);
         let stride = if self.stride > 0 {
             self.stride as usize
@@ -289,8 +301,9 @@ impl Decoder {
             (-self.stride) as usize
         }
         .max(w);
-        let y_size = stride.checked_mul(h)?;
-        if data.len() < y_size + stride * (h / 2).max(1) {
+        let full_h = self.height as usize;
+        let y_size = stride.checked_mul(full_h)?;
+        if data.len() < y_size + stride * (full_h / 2).max(1) {
             let _ = buf.Unlock();
             return None;
         }
@@ -317,7 +330,7 @@ impl Decoder {
             }
         }
         let _ = buf.Unlock();
-        Some((self.width, self.height, rgba))
+        Some((out_w as u32, out_h as u32, rgba))
     }
 }
 
