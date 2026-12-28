@@ -81,7 +81,7 @@ object MirrorBlackout {
                     val density = app.resources.displayMetrics.density
                     val wv = TextView(app).apply {
                         text = "轻点此处点亮屏幕"
-                        setTextColor(0xCCFFFFFF)
+                        setTextColor(0xCCFFFFFF.toInt())
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                         gravity = Gravity.CENTER
                         setPadding(0, 0, 0, 0)
