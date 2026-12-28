@@ -174,7 +174,18 @@ class SyncService : Service(), BridgeListener {
             MirrorProjection.start(this, code, data)
             Notifier.showMirrorRunning(this)
         } else {
-            startForeground(Notifier.FG_ID, Notifier.serviceNotification(this, BridgeState.state.value))
+            // 不能再用 2 参 startForeground：Android 14 会按 Manifest 里声明的全部类型
+            // （含 mediaProjection）起前台，而普通启动时用户还没授权录屏 → SecurityException 闪退。
+            // 普通启动只显式声明 specialUse，等用户同意录屏后才在 START_MIRROR 分支加上 mediaProjection。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    Notifier.FG_ID,
+                    Notifier.serviceNotification(this, BridgeState.state.value),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(Notifier.FG_ID, Notifier.serviceNotification(this, BridgeState.state.value))
+            }
         }
 
         if (intent?.action == ACTION_STOP_MIRROR) {
