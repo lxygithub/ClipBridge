@@ -131,26 +131,30 @@ class MirrorA11yService : AccessibilityService() {
         dispatchRemote(g, durationMs)
     }
 
+    /** 手势代号：连续快速点击/滚轮时，旧手势的回调不能把新握手势的放行状态提前关掉。 */
+    @Volatile private var gestureGen = 0
+
     /** 电脑注入的手势先临时放行黑幕悬浮窗（否则触摸会被黑幕吃掉）。 */
     private fun dispatchRemote(g: GestureDescription, durationMs: Long) {
+        val gen = ++gestureGen
         MirrorBlackout.setPassThrough(true)
-        var restored = false
         val restore = {
-            if (!restored) {
-                restored = true
-                MirrorBlackout.setPassThrough(false)
-            }
+            if (gen == gestureGen) MirrorBlackout.setPassThrough(false)
         }
         val cb = object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) = restore()
-            override fun onCancelled(gestureDescription: GestureDescription?) = restore()
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                main.postDelayed({ restore() }, 180)
+            }
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                main.postDelayed({ restore() }, 180)
+            }
         }
         // 等 WindowManager 把「不拦截触摸」的 flag 落到输入分发器，再注入手势
         main.postDelayed({
             val ok = runCatching { dispatchGesture(g, cb, null) }.getOrDefault(false)
             if (!ok) restore()
-            else main.postDelayed({ restore() }, durationMs + 300)
-        }, 25)
+            else main.postDelayed({ restore() }, durationMs + 400)
+        }, 50)
     }
 
     /** 当前有焦点的输入框；没有就看焦点节点的可编辑子节点。 */
