@@ -434,6 +434,7 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onMirrorInput(json: String) {
+        MirrorProjection.noteRemoteInput()
         MirrorA11yService.handleInput(json)
     }
 

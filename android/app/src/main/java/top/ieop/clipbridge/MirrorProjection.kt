@@ -10,8 +10,10 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 
@@ -29,6 +31,12 @@ object MirrorProjection {
     private const val MAX_LONG_SIDE = 1600
     private const val FRAME_RATE = 20
     private const val BITRATE = 3_500_000
+    // 画面静止判定：P 帧（帧间差分）小于该字节数视为「画面没变」；
+    // 连续 IDLE_MS 没变化就暂停编码器，只每 PROBE_MS 探测一帧，避免静止画面空转发热。
+    private const val STATIC_FRAME_BYTES = 1800
+    private const val IDLE_MS = 1200L
+    private const val PROBE_MS = 450L
+    private const val TICK_MS = 140L
 
     private val lock = Any()
     @Volatile private var running = false
@@ -45,6 +53,12 @@ object MirrorProjection {
     private var sentConfig = false
     @Volatile private var configBytes: ByteArray? = null
     private var appCtx: Context? = null
+
+    // 以下状态只在编码器回调线程（cbHandler）里读写
+    private var lastActiveAt = 0L
+    private var suspended = false
+    private var probing = false
+    private var probeStartAt = 0L
 
     val isRunning: Boolean get() = running
 
@@ -133,6 +147,22 @@ object MirrorProjection {
                     }
                     if (!running) return
                     if (data.isEmpty()) return
+                    val now = SystemClock.uptimeMillis()
+                    val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    if (probing) {
+                        // 探测帧：画面变了（帧明显变大）→ 恢复全速；仍是极小的差分帧 → 立刻重新挂起
+                        if (data.size > STATIC_FRAME_BYTES) {
+                            lastActiveAt = now
+                            probing = false
+                        } else {
+                            probing = false
+                            if (suspendEncoder(codec, true)) {
+                                suspended = true
+                            }
+                        }
+                    } else if (isKey || data.size > STATIC_FRAME_BYTES) {
+                        lastActiveAt = now
+                    }
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                         configBytes = data
                         return
@@ -220,8 +250,68 @@ object MirrorProjection {
             sentConfig = false
             configBytes = null
             running = true
+            lastActiveAt = SystemClock.uptimeMillis()
+            suspended = false
+            probing = false
+            probeStartAt = 0L
             BridgeState.mirrorRunning.value = true
+            // 静止自动省电：持续 IDLE_MS 没看到「有变化」的帧就挂起编码器，之后每 PROBE_MS 恢复探测一帧；
+            // 画面一变（或电脑发来键鼠操作）立即恢复 20fps，静止时编码器几乎不干活、也不往电脑发帧。
+            cbHandler.post(object : Runnable {
+                override fun run() {
+                    if (!running || encoder !== enc) return
+                    val now = SystemClock.uptimeMillis()
+                    if (probing && now - probeStartAt > 600L) probing = false
+                    if (now - lastActiveAt > IDLE_MS) {
+                        if (!suspended && !probing) {
+                            if (suspendEncoder(enc, true)) {
+                                suspended = true
+                            }
+                        } else if (suspended && now - probeStartAt >= PROBE_MS) {
+                            probeStartAt = now
+                            if (suspendEncoder(enc, false)) {
+                                suspended = false
+                                probing = true
+                            }
+                        }
+                    } else if (suspended) {
+                        if (suspendEncoder(enc, false)) {
+                            suspended = false
+                            probing = false
+                        }
+                    }
+                    cbHandler.postDelayed(this, TICK_MS)
+                }
+            })
             Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 hw")
+        }
+    }
+
+    private fun suspendEncoder(codec: MediaCodec, on: Boolean): Boolean = runCatching {
+        codec.setParameters(Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_SUSPEND, if (on) 1 else 0)
+        })
+    }.isSuccess
+
+    /** 电脑发来键鼠操作：立刻唤醒编码器全速出帧（静止挂起时最多 0.45s 才探测到变化，交互不能等）。 */
+    fun noteRemoteInput() {
+        val h = handler ?: return
+        val app = appCtx ?: return
+        if (!running) return
+        h.post {
+            if (!running) return@post
+            lastActiveAt = SystemClock.uptimeMillis()
+            probing = false
+            if (suspended) {
+                val codec = encoder ?: return@post
+                if (suspendEncoder(codec, false)) suspended = false
+                // 交互后立刻要一帧完整关键帧，PC 端不用等下一个 5 秒关键帧周期
+                runCatching {
+                    codec.setParameters(Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    })
+                }
+            }
         }
     }
 
@@ -269,5 +359,7 @@ object MirrorProjection {
         sentStart = false
         sentConfig = false
         configBytes = null
+        suspended = false
+        probing = false
     }
 }
