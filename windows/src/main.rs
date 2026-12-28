@@ -304,6 +304,20 @@ struct InputHub {
     streams: AsyncMutex<HashMap<String, iroh::endpoint::SendStream>>,
 }
 
+impl InputHub {
+    /// 连接进来后先把控制流开好（后台做）：第一条键鼠事件不用再等 open_bi 建流。
+    async fn ensure(&self, conn: &Connection) {
+        let key = conn.remote_id().to_string();
+        let mut guard = self.streams.lock().await;
+        if guard.contains_key(&key) {
+            return;
+        }
+        if let Ok((send, _recv)) = conn.open_bi().await {
+            guard.insert(key, send);
+        }
+    }
+}
+
 /// 往某台手机的常驻控制流写一帧（没流就开一条；写失败/超时就丢掉旧流，下次重建）。
 async fn write_control(hub: &InputHub, conn: &Connection, ty: u8, payload: &[u8]) -> bool {
     let key = conn.remote_id().to_string();
@@ -852,6 +866,12 @@ async fn serve_net(
                 }
             });
             let tail = conn.clone();
+            {
+                // 提前打开这台手机的常驻控制流，避免第一次点击多等一个建流往返
+                let hub0 = Arc::clone(&hub);
+                let conn0 = conn.clone();
+                tokio::spawn(async move { hub0.ensure(&conn0).await; });
+            }
             if let Err(err) =
                 handle_conn(conn, id.to_string(), store, pending, outgoing, completions, inbox, app_h, hub).await
             {
@@ -1151,6 +1171,7 @@ async fn handle_conn(
                             let mut stat_blit = ui::UI_BLITS.load(std::sync::atomic::Ordering::Relaxed);
                             let mut stat_lat_sum = 0u64;
                             let mut stat_lat_n = 0u64;
+                            let mut stat_total = 0u64;
                             let request_key = |last: &mut Option<std::time::Instant>| {
                                 let now = std::time::Instant::now();
                                 let due = last
@@ -1196,6 +1217,7 @@ async fn handle_conn(
                                 }
                                 for payload in &batch[start..] {
                                     stat_bytes += payload.len() as u64;
+                                    stat_total += 1;
                                     if h264::is_keyframe(payload) {
                                         stat_kf += 1;
                                     }
@@ -1233,7 +1255,7 @@ async fn handle_conn(
                                         "-".to_string()
                                     };
                                     eprintln!(
-                                        "[mirror] {:.1} fps kf={} recv={}KB in={} blit={} qdrop={} inlat={} (batch={})",
+                                        "[mirror] {:.1} fps kf={} recv={}KB in={} blit={} qdrop={} inlat={} rtot={} (batch={})",
                                         stat_frames as f32 / secs.max(0.001),
                                         stat_kf,
                                         stat_bytes / 1024,
@@ -1241,6 +1263,7 @@ async fn handle_conn(
                                         blit_now.saturating_sub(stat_blit),
                                         stat_drops,
                                         lat,
+                                        stat_total,
                                         batch.len()
                                     );
                                     stat_t = std::time::Instant::now();

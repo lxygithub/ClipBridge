@@ -53,6 +53,8 @@ class MirrorA11yService : AccessibilityService() {
         /** 每段连续手势的时长：电脑端每 ~40ms 续一段、静止时 ~120ms 保活一次，远小于它 */
         private const val DRAG_SLICE_MS = 450L
         private const val DRAG_END_MS = 20L
+        /** 最近一次开始执行注入的时间戳（uptimeMillis*1000，us）：编码回调据此算「注入→画面被采集」延迟 */
+        @Volatile var lastInjectAtUs: Long = 0L
         @Volatile private var instance: MirrorA11yService? = null
         private val main = Handler(Looper.getMainLooper())
 
@@ -71,15 +73,23 @@ class MirrorA11yService : AccessibilityService() {
         /** 电脑发来一条键鼠事件（JSON），转到主线程注入。 */
         fun handleInput(json: String) {
             val svc = instance ?: return
-            main.post { runCatching { svc.inject(json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") } }
+            val t0 = android.os.SystemClock.uptimeMillis()
+            main.post {
+                val q = android.os.SystemClock.uptimeMillis() - t0
+                svc.stQSum += q
+                svc.stQN++
+                if (q > svc.stQMax) svc.stQMax = q
+                runCatching { svc.inject(json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") }
+            }
         }
 
         /** 投屏统计上报里拼进去的无障碍注入计数（判断连续手势在这台机器上是否派发成功）。 */
         fun statsJson(): String {
             val svc = instance ?: return "\"a11y\":\"off\""
+            val q = if (svc.stQN > 0) "${svc.stQSum / svc.stQN}ms/${svc.stQMax}ms" else "-"
             return "\"a11y\":\"d${svc.stDownOk}/${svc.stDownFail} m${svc.stMoveOk}/${svc.stMoveFail}" +
                 " e${svc.stEndOk}/${svc.stEndFail} fb${svc.stFallback} t${svc.stTap} s${svc.stSwipe}\"" +
-                ",\"pkg\":\"${svc.lastPkg}\""
+                ",\"pkg\":\"${svc.lastPkg}\",\"a11yq\":\"$q\""
         }
     }
 
@@ -89,6 +99,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun inject(json: String) {
+        lastInjectAtUs = android.os.SystemClock.uptimeMillis() * 1000L
         val o = runCatching { JSONObject(json) }.getOrNull() ?: return
         val (sw, sh) = screenSize()
         val w = sw.toFloat()
@@ -230,6 +241,10 @@ class MirrorA11yService : AccessibilityService() {
     @Volatile private var stFallback = 0
     @Volatile private var stTap = 0
     @Volatile private var stSwipe = 0
+    // 主线程队列等待统计（JNI 回调 → main.post 被执行的耗时）
+    @Volatile private var stQSum = 0L
+    @Volatile private var stQN = 0L
+    @Volatile private var stQMax = 0L
 
     private fun startDrag(x: Float, y: Float) {
         // 新按下：丢掉之前排队的离散手势，避免队列里排着的滑动和手指冲突

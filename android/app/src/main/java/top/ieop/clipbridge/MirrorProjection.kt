@@ -12,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.ArrayBlockingQueue
@@ -38,7 +39,7 @@ object MirrorProjection {
     // 720x1600 是 16 的倍数，60fps 下硬件编码器负载可控。
     private const val MAX_LONG_SIDE = 1600
     private const val FRAME_RATE = 60
-    private const val BITRATE = 6_000_000
+    private const val BITRATE = 8_000_000
     // 发送队列最多攒几帧（60fps 下 12 帧 = 200ms）：只用来吸收网络/调度抖动
     private const val SEND_QUEUE_FRAMES = 12
 
@@ -195,6 +196,24 @@ object MirrorProjection {
                     }
                     statEnc++
                     if (key) statKf++
+                    // 延迟埋点（都在 cbHandler 线程）：采集→编码输出耗时、无障碍注入→画面被采集耗时
+                    val nowUs = SystemClock.uptimeMillis() * 1000L
+                    val pts = info.presentationTimeUs
+                    if (pts > 0 && nowUs > pts) {
+                        val d = nowUs - pts
+                        if (d < 2_000_000L) {
+                            encLatSum += d; encLatN++
+                            if (d > encLatMax) encLatMax = d
+                        }
+                    }
+                    val injAt = MirrorA11yService.lastInjectAtUs
+                    if (injAt > 0 && nowUs >= injAt) {
+                        val d = nowUs - injAt
+                        if (d < 1_500_000L) {
+                            i2cSum += d; i2cN++
+                            if (d > i2cMax) i2cMax = d
+                        }
+                    }
                     if (!queue.offer(OutFrame(out, key))) {
                         queue.clear()
                         if (key) {
@@ -305,10 +324,16 @@ object MirrorProjection {
                     val enc = statEnc; val sent = statSent; val drop = statDropFrames
                     val kf = statKf; val req = statKeyReq
                     val q = sendQueue?.size ?: -1
+                    val encLat = if (encLatN > 0) "${encLatSum / encLatN / 1000}ms/${encLatMax / 1000}ms" else "-"
+                    val i2c = if (i2cN > 0) "${i2cSum / i2cN / 1000}ms/${i2cMax / 1000}ms" else "-"
                     val json = "{\"enc\":${enc - pEnc},\"sent\":${sent - pSent},\"kf\":${kf - pKf}" +
                         ",\"drop\":${drop - pDrop},\"keyReq\":${req - pReq}" +
-                        ",\"dropState\":$statDropState,\"q\":$q,${MirrorA11yService.statsJson()}}"
+                        ",\"dropState\":$statDropState,\"q\":$q,\"total\":$sent" +
+                        ",\"enclat\":\"$encLat\",\"i2c\":\"$i2c\"," +
+                        MirrorA11yService.statsJson() + "}"
                     pEnc = enc; pSent = sent; pDrop = drop; pKf = kf; pReq = req
+                    encLatSum = 0; encLatN = 0; encLatMax = 0
+                    i2cSum = 0; i2cN = 0; i2cMax = 0
                     Thread({ runCatching { Native.nativeSendStats(json) } }, "clipbridge-mirror-stat").start()
                     cbHandler.postDelayed(this, 2000)
                 }
@@ -345,6 +370,13 @@ object MirrorProjection {
     @Volatile private var statKf = 0L
     @Volatile private var statKeyReq = 0L
     @Volatile private var statDropState = false
+    // 以下延迟统计只在 cbHandler 线程读写
+    private var encLatSum = 0L
+    private var encLatN = 0L
+    private var encLatMax = 0L
+    private var i2cSum = 0L
+    private var i2cN = 0L
+    private var i2cMax = 0L
 
     private fun postStop(ctx: Context?) {
         val c = ctx ?: appCtx ?: return
