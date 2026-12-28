@@ -39,8 +39,8 @@ object MirrorProjection {
     private const val MAX_LONG_SIDE = 1600
     private const val FRAME_RATE = 30
     private const val BITRATE = 4_500_000
-    // 发送队列最多攒几帧（20fps 下 4 帧 = 200ms）：超过说明链路已经跟不上，宁可丢帧要关键帧也不积压
-    private const val SEND_QUEUE_FRAMES = 4
+    // 发送队列最多攒几帧（30fps 下 12 帧 = 400ms）：只用来吸收网络/调度抖动
+    private const val SEND_QUEUE_FRAMES = 12
 
     private class OutFrame(val data: ByteArray, val key: Boolean)
 
@@ -98,12 +98,15 @@ object MirrorProjection {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-                // 限制进入编码器的帧率（API 29+），避免 VirtualDisplay 按屏幕刷新率推帧导致编码器空转发热
-                runCatching { setInteger("max-fps-to-encoder", FRAME_RATE) }
-                // 实时优先级：投屏编码别被后台任务挤掉
+                // 关键：让 Surface 输入模式真正按 30fps 喂帧——KEY_MAX_FPS_TO_ENCODER 的值必须是 float，
+                // 之前用 setInteger 写进去不会生效，屏幕一动编码器就按屏刷（实测冲到 60~90fps）出帧，
+                // 手机发热、发送队列被冲爆、电脑端解码也跟着吃紧。setFloat 后超过 30fps 的帧在源头丢掉。
+                runCatching { setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, FRAME_RATE.toFloat()) }
+                // 实时优先级；desired encoder latency=0 帧（设备支持时输出不攒帧）
                 runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
-                // 关键帧按周期 5 秒一次（每次 I 帧码率尖峰、发热明显）；交互/积压时按需请求关键帧，不依赖这个周期
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
+                runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
+                // 周期关键帧 2 秒：队列溢出/积压后即使按需请求关键帧不被编码器支持，也最多等 2 秒就能重新对齐
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
@@ -182,18 +185,27 @@ object MirrorProjection {
                     // 发送队列积压（网络抖动/带宽不够）：丢掉排队旧帧，之后的 P 帧也先不送，
                     // 立刻向编码器要一个关键帧，让电脑端从关键帧重新对齐，延迟不会越积越长。
                     if (dropping) {
-                        if (!key) return
+                        if (!key) {
+                            statDropFrames++
+                            return
+                        }
                         dropping = false
+                        statDropState = false
                         queue.clear()
                     }
+                    statEnc++
+                    if (key) statKf++
                     if (!queue.offer(OutFrame(out, key))) {
                         queue.clear()
                         if (key) {
                             // 关键帧本身不能丢：没有它后面的 P 帧都解不了
                             queue.offer(OutFrame(out, true))
                             dropping = false
+                            statDropState = false
                         } else {
                             dropping = true
+                            statDropState = true
+                            statDropFrames++
                             // 在编解码回调线程里不直接调 setParameters，post 回本线程队列下一轮再调，避免和回调重入
                             cbHandler.post { if (running) requestSyncFrame(codec) }
                         }
@@ -242,6 +254,7 @@ object MirrorProjection {
             sentConfig = false
             configBytes = null
             dropping = false
+            statEnc = 0; statSent = 0; statDropFrames = 0; statKf = 0; statKeyReq = 0; statDropState = false
             running = true
             BridgeState.mirrorRunning.value = true
 
@@ -275,6 +288,7 @@ object MirrorProjection {
                             postStop(appCtxForStop)
                             break
                         }
+                        statSent++
                     }
                 } catch (_: InterruptedException) {
                     // stopLocked 主动中断：正常退出
@@ -283,6 +297,23 @@ object MirrorProjection {
             st.isDaemon = true
             st.start()
             senderThread = st
+            // 每 2s 把手机侧编码/发送/丢帧/无障碍注入计数发给电脑写进日志（诊断卡顿到底卡在哪一段）
+            val statRun = object : Runnable {
+                var pEnc = 0L; var pSent = 0L; var pDrop = 0L; var pKf = 0L; var pReq = 0L
+                override fun run() {
+                    if (!running || handler !== cbHandler) return
+                    val enc = statEnc; val sent = statSent; val drop = statDropFrames
+                    val kf = statKf; val req = statKeyReq
+                    val q = sendQueue?.size ?: -1
+                    val json = "{\"enc\":${enc - pEnc},\"sent\":${sent - pSent},\"kf\":${kf - pKf}" +
+                        ",\"drop\":${drop - pDrop},\"keyReq\":${req - pReq}" +
+                        ",\"dropState\":$statDropState,\"q\":$q,${MirrorA11yService.statsJson()}}"
+                    pEnc = enc; pSent = sent; pDrop = drop; pKf = kf; pReq = req
+                    Thread({ runCatching { Native.nativeSendStats(json) } }, "clipbridge-mirror-stat").start()
+                    cbHandler.postDelayed(this, 2000)
+                }
+            }
+            cbHandler.postDelayed(statRun, 2000)
             Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 hw")
         }
     }
@@ -295,16 +326,25 @@ object MirrorProjection {
         }
     }
 
-    /** 电脑端发现积压/需要重新对齐时发来：立刻让编码器出一个关键帧（不等 5 秒周期）。 */
+    /** 电脑端发现积压/需要重新对齐时发来：立刻让编码器出一个关键帧（不等周期关键帧）。 */
     fun requestKeyFrame() {
         val h = handler ?: return
         if (!running) return
+        statKeyReq++
         h.post {
             if (!running) return@post
             val codec = encoder ?: return@post
             requestSyncFrame(codec)
         }
     }
+
+    // 诊断计数（供每 2s 的统计上报）
+    @Volatile private var statEnc = 0L
+    @Volatile private var statSent = 0L
+    @Volatile private var statDropFrames = 0L
+    @Volatile private var statKf = 0L
+    @Volatile private var statKeyReq = 0L
+    @Volatile private var statDropState = false
 
     private fun postStop(ctx: Context?) {
         val c = ctx ?: appCtx ?: return

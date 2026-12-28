@@ -1099,6 +1099,27 @@ impl Session {
         }
     }
 
+    /// 手机 → 电脑的诊断统计（短连接临时流，每 2s 一条，电脑端打进日志）。
+    fn send_stat(&self, json: &str) -> bool {
+        let conn = { self.conn.lock().unwrap().clone() };
+        let Some(conn) = conn else { return false };
+        rt().block_on(async {
+            let Ok((mut send, _recv)) = conn.open_bi().await else {
+                return false;
+            };
+            let ok = matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    protocol::write_frame(&mut send, protocol::MSG_MIRROR_STAT, json.as_bytes()),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            let _ = send.finish();
+            ok
+        })
+    }
+
     /// 收尾：写 MSG_MIRROR_END 并结束流。
     fn mirror_end(&self) {
         let stream = self.mirror_tx.lock().unwrap().take();
@@ -1685,6 +1706,22 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorEnd(
     if let Some(sess) = sess {
         sess.mirror_end();
     }
+}
+
+/// `Native.sendStats(json)`：投屏诊断统计，发给电脑端写日志。
+#[no_mangle]
+pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendStats(
+    mut env: JNIEnv,
+    _class: JObject,
+    json: JString,
+) -> jboolean {
+    let sess = slot().lock().unwrap().clone();
+    let Some(sess) = sess else { return JNI_FALSE };
+    let Ok(text) = env.get_string(&json) else {
+        return JNI_FALSE;
+    };
+    let body: String = text.into();
+    if sess.send_stat(&body) { JNI_TRUE } else { JNI_FALSE }
 }
 
 /// `Native.selfInfo()` → `"<id>|<relay>|<state>"`，主界面展示用。

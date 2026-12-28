@@ -1145,6 +1145,10 @@ async fn handle_conn(
                             let mut stat_t = std::time::Instant::now();
                             let mut stat_frames = 0u64;
                             let mut stat_drops = 0u64;
+                            let mut stat_kf = 0u64;
+                            let mut stat_bytes = 0u64;
+                            let mut stat_in = ui::INPUT_SENT.load(std::sync::atomic::Ordering::Relaxed);
+                            let mut stat_blit = ui::UI_BLITS.load(std::sync::atomic::Ordering::Relaxed);
                             let request_key = |last: &mut Option<std::time::Instant>| {
                                 let now = std::time::Instant::now();
                                 let due = last
@@ -1189,6 +1193,10 @@ async fn handle_conn(
                                     }
                                 }
                                 for payload in &batch[start..] {
+                                    stat_bytes += payload.len() as u64;
+                                    if h264::is_keyframe(payload) {
+                                        stat_kf += 1;
+                                    }
                                     let (tw, th) = app_dec.mirror_target_size();
                                     dec.decode_scaled(payload, tw, th, |sw, sh, fw, fh, px| {
                                         cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1196,18 +1204,28 @@ async fn handle_conn(
                                         app_dec.mirror_frame(sw, sh, fw, fh, px);
                                     });
                                 }
-                                // 每 3 秒打一行：实际解码帧率 + 因积压丢弃的帧数，排查卡顿/积压时不用靠猜
+                                // 每 3 秒打一行：解码帧率/关键帧数/收包量/发出的键鼠事件/UI 贴图次数/积压丢帧
                                 if stat_t.elapsed() >= std::time::Duration::from_secs(3) {
                                     let secs = stat_t.elapsed().as_secs_f32();
+                                    let in_now = ui::INPUT_SENT.load(std::sync::atomic::Ordering::Relaxed);
+                                    let blit_now = ui::UI_BLITS.load(std::sync::atomic::Ordering::Relaxed);
                                     eprintln!(
-                                        "[mirror] {:.1} fps, queued_drop={} (last batch={})",
+                                        "[mirror] {:.1} fps kf={} recv={}KB in={} blit={} qdrop={} (batch={})",
                                         stat_frames as f32 / secs.max(0.001),
+                                        stat_kf,
+                                        stat_bytes / 1024,
+                                        in_now.saturating_sub(stat_in),
+                                        blit_now.saturating_sub(stat_blit),
                                         stat_drops,
                                         batch.len()
                                     );
                                     stat_t = std::time::Instant::now();
                                     stat_frames = 0;
                                     stat_drops = 0;
+                                    stat_kf = 0;
+                                    stat_bytes = 0;
+                                    stat_in = in_now;
+                                    stat_blit = blit_now;
                                 }
                             }
                         });
@@ -1258,6 +1276,11 @@ async fn handle_conn(
                     let secs = t0.elapsed().as_secs_f32().max(0.001);
                     println!("[mirror] end {frames} frames in {secs:.1}s ({:.1} fps)", frames as f32 / secs);
                     app.mirror_ended();
+                    let _ = send.finish();
+                }
+                protocol::MSG_MIRROR_STAT => {
+                    // 手机每 2s 上报的投屏统计（编码/发送/丢帧/关键帧/无障碍注入计数）
+                    println!("[mirror-phone] {}", String::from_utf8_lossy(&payload));
                     let _ = send.finish();
                 }
                 other => eprintln!("[conn] unsupported type {other:#04x}"),

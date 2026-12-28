@@ -73,6 +73,9 @@ object Native {
 
     /** 结束投屏流。 */
     external fun nativeSendMirrorEnd()
+
+    /** 投屏诊断统计（JSON）：开一条临时控制流发给电脑，电脑端写进日志。 */
+    external fun nativeSendStats(json: String): Boolean
 }
 
 /** Rust 侧通过 JNI 回调这些方法，方法名与签名必须保持一致。 */

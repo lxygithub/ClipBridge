@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,8 +53,11 @@ const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_TICK: usize = 1;
 /// 复制/发送后的浮动提示，1.2 秒后自动消失
 const TIMER_HINT: usize = 2;
-/// 投屏拖动中的保活/移动发送节拍（按住鼠标时周期性把光标位置续给手机）
+/// 投屏拖动中的位置采样/保活节拍（25ms ≈ 40Hz）
 const TIMER_MIRROR_DRAG: usize = 3;
+/// 诊断计数：PC 发出的键鼠事件总数 / 实际贴到窗口的投屏帧数（每 3s 随日志输出差值）
+pub static INPUT_SENT: AtomicU64 = AtomicU64::new(0);
+pub static UI_BLITS: AtomicU64 = AtomicU64::new(0);
 
 const CMD_OPEN: usize = 2001;
 const CMD_AUTOSTART: usize = 2003;
@@ -293,8 +296,8 @@ pub struct App {
     mirror_frame: Mutex<Option<MirrorFrame>>,
     /// 解码后的 DIB 缓存：(版本号, 位图)，只在 UI 线程用
     mirror_dib: Mutex<Option<(u64, clipimg::Thumb)>>,
-    /// 左键按在投屏画面上的起点 + 按下时刻（用于区分「点按」和「拖动」）
-    mirror_down: Mutex<Option<(POINT, Instant)>>,
+    /// 左键按在投屏画面上：上一次已发送的光标位置 + 发送时刻（按下开始、松手清空）
+    mirror_down: Mutex<Option<MirrorDrag>>,
     /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此重建）
     mirror_ver: std::sync::atomic::AtomicU64,
     /// 是否让手机进入伪熄屏（黑幕）: 0 否 1 是
@@ -315,6 +318,12 @@ pub struct MirrorFrame {
     pub w: u32,
     pub h: u32,
     pub pixels: Vec<u8>,
+}
+
+/// 投屏拖动状态：最近一次发给手机的坐标 + 时间（保活用）。
+struct MirrorDrag {
+    sent: POINT,
+    at: Instant,
 }
 
 /// 预览中的图：已经缩到长边 ≤1600 的位图 + 原始尺寸，面板里再按窗口大小贴合。
@@ -1101,6 +1110,7 @@ impl App {
     pub fn send_input(&self, json: &str) {
         let tx = self.sender.lock().unwrap().clone();
         if let Some(tx) = tx {
+            INPUT_SENT.fetch_add(1, Ordering::Relaxed);
             let _ = tx.send(Outgoing::Input(json.to_string()));
         }
     }
@@ -1473,8 +1483,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             } else if wp == TIMER_MIRROR_DRAG {
-                // 拖动保活：鼠标按住不动时也定期续一段 move，手机端的连续手势才不会超时断掉；
-                // 鼠标移动时这里也负责把最新光标位置补发（WM_MOUSEMOVE 里做即时发送）
+                // 拖动节拍（25ms ≈ 40Hz）：采样当前光标位置，位置变了或每 120ms 保活发一条 move。
+                // 不跟鼠标回报率同步发（高 DPI 鼠标回报率可达 500Hz，会把手机无障碍手势通道刷爆）。
                 let active = (*app).mirror_down.lock().unwrap().is_some();
                 if (*app).page() == 2 && (*app).mirror_state() == 2 && active {
                     let mut pt: POINT = std::mem::zeroed();
@@ -1490,12 +1500,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let send = {
                             let mut g = (*app).mirror_down.lock().unwrap();
                             match g.as_mut() {
-                                Some((last, last_t)) => {
-                                    let dx = (cpt.x - last.x) as i64;
-                                    let dy = (cpt.y - last.y) as i64;
-                                    if dx * dx + dy * dy >= 1 || last_t.elapsed().as_millis() >= 120 {
-                                        *last = cpt;
-                                        *last_t = Instant::now();
+                                Some(d) => {
+                                    let moved = d.sent.x != cpt.x || d.sent.y != cpt.y;
+                                    if moved || d.at.elapsed().as_millis() >= 120 {
+                                        d.sent = cpt;
+                                        d.at = Instant::now();
                                         Some(mirror_json_xy("move", &vid, cpt))
                                     } else {
                                         None
@@ -1582,37 +1591,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             if is_hist && (*app).page() == 2 {
-                // 投屏页：左键按着时把光标位置实时续给手机（拖动/滑动跟手），不重绘本窗
-                if (*app).mirror_state() == 2 {
-                    let pt = POINT {
-                        x: (((lp & 0xFFFF) as i16) as i32),
-                        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
-                    };
-                    let send = {
-                        let mut g = (*app).mirror_down.lock().unwrap();
-                        match g.as_mut() {
-                            Some((last, last_t)) => {
-                                let dx = (pt.x - last.x) as i64;
-                                let dy = (pt.y - last.y) as i64;
-                                // 位移 >=1px 且距上次发送 >=10ms 才发，避免高频鼠标事件刷爆投屏控制流
-                                if dx * dx + dy * dy >= 1 && last_t.elapsed().as_millis() >= 10 {
-                                    *last = pt;
-                                    *last_t = Instant::now();
-                                    let mut rc: RECT = std::mem::zeroed();
-                                    GetClientRect(hwnd, &mut rc);
-                                    let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
-                                    Some(mirror_json_xy("move", &vid, pt))
-                                } else {
-                                    None
-                                }
-                            }
-                            None => None,
-                        }
-                    };
-                    if let Some(json) = send {
-                        (*app).send_input(&json);
-                    }
-                }
+                // 投屏页不需要列表 hover；拖动位置由 25ms 定时器统一采样发送（限速 ~40Hz），这里什么都不做
                 return 0;
             }
             if is_hist
@@ -1686,9 +1665,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if hit(&vid, pt) {
                     // 按下就立刻把 down 发给手机（真手指按下：马上有按压反馈），
                     // 之后的 move 持续续手势、松开再发 up——不再等松开才补一个 tap/drag。
-                    *(*app).mirror_down.lock().unwrap() = Some((pt, Instant::now()));
+                    *(*app).mirror_down.lock().unwrap() = Some(MirrorDrag { sent: pt, at: Instant::now() });
                     SetCapture(hwnd);
-                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 40, None);
+                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 25, None);
                     (*app).send_input(&mirror_json_xy("down", &vid, pt));
                 }
             }
@@ -3099,6 +3078,7 @@ unsafe fn paint_mirror_frame(hwnd: HWND, app: &App) -> bool {
     }
     clipimg::blit_thumb_at(hdc, dib, vid.left, vid.top);
     ReleaseDC(hwnd, hdc);
+    UI_BLITS.fetch_add(1, Ordering::Relaxed);
     true
 }
 

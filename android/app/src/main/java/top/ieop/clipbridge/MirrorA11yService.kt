@@ -66,6 +66,13 @@ class MirrorA11yService : AccessibilityService() {
             val svc = instance ?: return
             main.post { runCatching { svc.inject(json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") } }
         }
+
+        /** 投屏统计上报里拼进去的无障碍注入计数（判断连续手势在这台机器上是否派发成功）。 */
+        fun statsJson(): String {
+            val svc = instance ?: return "\"a11y\":\"off\""
+            return "\"a11y\":\"d${svc.stDownOk}/${svc.stDownFail} m${svc.stMoveOk}/${svc.stMoveFail}" +
+                " e${svc.stEndOk}/${svc.stEndFail} fb${svc.stFallback} t${svc.stTap} s${svc.stSwipe}\""
+        }
     }
 
     private fun screenSize(): Pair<Int, Int> {
@@ -133,6 +140,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun tapAt(x: Float, y: Float, durationMs: Long) {
+        stTap++
         val path = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
@@ -141,6 +149,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        stSwipe++
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
@@ -197,33 +206,56 @@ class MirrorA11yService : AccessibilityService() {
     private var dragLastX = 0f
     private var dragLastY = 0f
     private var dragActive = false
+    // 连续手势派发失败时退化为「松开时补一段 swipe」（旧行为）：至少拖动还能用，不会变成一串失效点按
+    private var dragFallback = false
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    private var dragStartAt = 0L
+
+    // 诊断计数（每 2s 随投屏统计上报给电脑）
+    @Volatile private var stDownOk = 0
+    @Volatile private var stDownFail = 0
+    @Volatile private var stMoveOk = 0
+    @Volatile private var stMoveFail = 0
+    @Volatile private var stEndOk = 0
+    @Volatile private var stEndFail = 0
+    @Volatile private var stFallback = 0
+    @Volatile private var stTap = 0
+    @Volatile private var stSwipe = 0
 
     private fun startDrag(x: Float, y: Float) {
         // 新按下：丢掉之前排队的离散手势，避免队列里排着的滑动和手指冲突
         gestureQueue.clear()
         gestureBusy = false
+        dragStartX = x
+        dragStartY = y
+        dragStartAt = android.os.SystemClock.uptimeMillis()
+        dragFallback = false
         val path = Path().apply { moveTo(x, y) }
         val stroke = try {
             GestureDescription.StrokeDescription(path, 0, DRAG_SLICE_MS, true)
         } catch (_: Throwable) {
+            stDownFail++; dragFallback = true; stFallback++
             return
         }
         val g = GestureDescription.Builder().addStroke(stroke).build()
         val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
         if (ok) {
+            stDownOk++
             dragStroke = stroke
             dragLastX = x
             dragLastY = y
             dragActive = true
+        } else {
+            // 派发失败（上一手势还没释放等）：退回松手补 swipe
+            stDownFail++; dragFallback = true; stFallback++
+            dragActive = false
+            dragStroke = null
         }
     }
 
     private fun dragMove(x: Float, y: Float) {
-        if (!dragActive) {
-            // down 没派发成功（比如上一手势刚结束）或丢包：从当前位置重新起一个连续 stroke
-            startDrag(x, y)
-            return
-        }
+        if (dragFallback || !dragActive) return
         var tx = x
         var ty = y
         // 原地按住时的保活点：给一个 0.05px 的微小位移，避免零长度 path 被系统拒绝（不可见，不漂移）
@@ -241,30 +273,42 @@ class MirrorA11yService : AccessibilityService() {
             null
         }
         if (next == null) {
+            stMoveFail++; stFallback++
+            dragFallback = true
             dragActive = false
             dragStroke = null
-            startDrag(x, y)
             return
         }
         val g = GestureDescription.Builder().addStroke(next).build()
         val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
         if (ok) {
+            stMoveOk++
             dragStroke = next
             dragLastX = tx
             dragLastY = ty
         } else {
-            // 上一段已经超时失效：重新起手，保持后续拖动不断
+            // 续手势被拒（上一段已超时/系统不支持）：退回松手补 swipe，而不是反复重启 down
+            stMoveFail++; stFallback++
+            dragFallback = true
             dragActive = false
             dragStroke = null
-            startDrag(x, y)
         }
     }
 
     private fun endDrag(x: Float, y: Float) {
-        if (!dragActive) {
-            // 没收到 down（或拖动中途重启失败）：按一次短点按兜底
+        if (dragFallback || !dragActive) {
+            dragActive = false
+            dragStroke = null
+            dragFallback = false
             gestureBusy = false
-            tapAt(x, y, 30L)
+            val dx = x - dragStartX
+            val dy = y - dragStartY
+            if (dx * dx + dy * dy < 100f) {
+                tapAt(x, y, 30L)
+            } else {
+                val ms = (android.os.SystemClock.uptimeMillis() - dragStartAt).coerceIn(120L, 600L)
+                swipe(dragStartX, dragStartY, x, y, ms)
+            }
             return
         }
         val path = Path().apply {
@@ -281,10 +325,24 @@ class MirrorA11yService : AccessibilityService() {
         if (next != null) {
             val g = GestureDescription.Builder().addStroke(next).build()
             val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
-            if (!ok) tapAt(x, y, 30L)
+            if (ok) {
+                stEndOk++
+            } else {
+                stEndFail++
+                swipeOrTap(dragStartX, dragStartY, x, y)
+            }
         } else {
-            tapAt(x, y, 40L)
+            stEndFail++
+            swipeOrTap(dragStartX, dragStartY, x, y)
         }
+    }
+
+    private fun swipeOrTap(x1: Float, y1: Float, x2: Float, y2: Float) {
+        gestureBusy = false
+        val dx = x2 - x1
+        val dy = y2 - y1
+        if (dx * dx + dy * dy < 100f) tapAt(x2, y2, 40L)
+        else swipe(x1, y1, x2, y2, (android.os.SystemClock.uptimeMillis() - dragStartAt).coerceIn(120L, 600L))
     }
 
     /** 当前有焦点的输入框；没有就看焦点节点的可编辑子节点。 */
