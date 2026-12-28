@@ -1672,12 +1672,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     (*app).set_page(next);
                 } else if hit(&mirror_chip_rect(rc.right), pt) {
                     (*app).set_page(2);
-                    let connected = (*app).link.lock().unwrap().connected;
-                    if connected {
-                        (*app).mirror_request();
-                    } else {
-                        (*app).set_hint("手机还没连上，连上后在投屏页点开始投屏");
+                    let st = (*app).mirror_state();
+                    if st == 0 {
+                        let connected = (*app).link.lock().unwrap().connected;
+                        if connected {
+                            (*app).mirror_request();
+                        } else {
+                            (*app).set_hint("手机还没连上，连上后在投屏页点开始投屏");
+                        }
                     }
+                    // st == 1（已请求等授权）或 2（已在投屏）：只进投屏页，不重复发请求把状态打回等待授权
                     InvalidateRect(hwnd, ptr::null(), 0);
                 } else {
                     let idx = row_at(&*app, rc.right, pt);

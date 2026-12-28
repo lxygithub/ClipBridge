@@ -398,13 +398,19 @@ class SyncService : Service(), BridgeListener {
     }
 
     override fun onMirrorRequest() {
+        // 已经在投屏（用户是从手机端发起的）就忽略重复请求，别弹出无效的授权提醒
+        if (MirrorProjection.isRunning) return
         Notifier.showMirrorRequest(this)
     }
 
     override fun onMirrorStop() {
-        MirrorProjection.stop(this)
-        MirrorBlackout.hide(this)
-        pendingBlackout = false
+        // 这个回调来自 Rust/JNI 网络线程：不能在该线程直接调 nativeSendMirrorEnd
+        // （会重入 tokio runtime 导致 panic）；MediaCodec/悬浮窗收尾也统一回主线程做
+        Handler(Looper.getMainLooper()).post {
+            MirrorProjection.stop(this)
+            MirrorBlackout.hide(this)
+            pendingBlackout = false
+        }
     }
 
     override fun onMirrorInput(json: String) {
