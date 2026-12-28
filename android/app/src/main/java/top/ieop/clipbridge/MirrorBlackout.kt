@@ -57,13 +57,13 @@ object MirrorBlackout {
                         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         format = PixelFormat.OPAQUE
                         alpha = 1.0f
-                        // 把窗口亮度压到最低：HyperOS 会把悬浮窗按半透明合成，
-                        // 仅靠黑幕盖不严；压亮度后物理屏幕接近全黑。
-                        // 系统 dim 层会被采进投屏流，但 PC 端在黑屏期间有自动亮度增益补偿。
-                        screenBrightness = 0.0f
-                        // 注意：不能常驻 FLAG_NOT_TOUCHABLE，否则手机点屏幕无法点亮；
+                        // FLAG_SECURE：这层黑幕不进入 MediaProjection/截图（电脑端仍然看到下层真实画面），
+                        // 但手机物理屏幕上它照样是纯黑不透明。
+                        // 不能再设 screenBrightness=0：系统 dim 层会被采进投屏流，把电脑端画面压成全黑。
+                        // 也不能常驻 FLAG_NOT_TOUCHABLE：否则手机点屏幕无法点亮；
                         // 电脑远程手势注入前会临时加回该 flag（setPassThrough），手势结束再恢复。
-                        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        flags = WindowManager.LayoutParams.FLAG_SECURE or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
