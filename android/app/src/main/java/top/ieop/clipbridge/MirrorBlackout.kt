@@ -13,7 +13,7 @@ import android.view.View
 import android.view.WindowManager
 
 /**
- * 投屏时的「伪熄屏」：全屏纯黑、不可触摸的悬浮窗 + 亮度拉到最低 + 保持屏幕常亮。
+ * 投屏时的「伪熄屏」：全屏纯黑、不可触摸的悬浮窗 + 保持屏幕常亮。
  *
  * 为什么不是真熄屏：普通 App 没有权限在物理屏幕断电后继续让 MediaProjection 出帧
  * （那是 scrcpy 靠 adb/root 调系统隐藏接口做的事）。这层黑幕盖在上面，
@@ -54,8 +54,10 @@ object MirrorBlackout {
                         width = WindowManager.LayoutParams.MATCH_PARENT
                         height = WindowManager.LayoutParams.MATCH_PARENT
                         gravity = Gravity.TOP or Gravity.START
-                        // 亮度压到最低（0.01），黑幕像素本身全黑
-                        screenBrightness = 0.01f
+                        // 注意：绝对不能在这里设 screenBrightness 压低亮度！
+                        // 系统调暗窗口靠的是在所有图层上叠一层半透明黑色 dim layer，
+                        // MediaProjection 会把 dim 层一起采进去，导致电脑端画面跟着变黑看不清。
+                        // 纯黑悬浮窗在 OLED 上黑像素本来就不发光（照样省电），LCD 只是遮光不省背光。
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             layoutInDisplayCutoutMode =
                                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
