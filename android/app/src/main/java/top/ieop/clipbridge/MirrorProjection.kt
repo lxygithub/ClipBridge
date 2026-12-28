@@ -34,11 +34,11 @@ import java.util.concurrent.TimeUnit
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    // 长边 1600（1080x2400 → 720x1600，均为 16 倍数）@20fps：硬件编码器持续满帧 30fps 编码
-    // 会让手机明显发热，降一档分辨率/帧率/码率并拉长关键帧间隔，肉眼看仍清晰且不卡。
+    // 长边 1600 @30fps：20fps 在手机上滚动/动画明显一顿一顿（看着像卡），提到 30fps；
+    // 分辨率/码率仍克制（不再用之前 1920/6Mbps 那档），关键帧 5 秒 + 按需请求，控制发热。
     private const val MAX_LONG_SIDE = 1600
-    private const val FRAME_RATE = 20
-    private const val BITRATE = 3_500_000
+    private const val FRAME_RATE = 30
+    private const val BITRATE = 4_500_000
     // 发送队列最多攒几帧（20fps 下 4 帧 = 200ms）：超过说明链路已经跟不上，宁可丢帧要关键帧也不积压
     private const val SEND_QUEUE_FRAMES = 4
 
@@ -100,6 +100,8 @@ object MirrorProjection {
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
                 // 限制进入编码器的帧率（API 29+），避免 VirtualDisplay 按屏幕刷新率推帧导致编码器空转发热
                 runCatching { setInteger("max-fps-to-encoder", FRAME_RATE) }
+                // 实时优先级：投屏编码别被后台任务挤掉
+                runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 // 关键帧按周期 5 秒一次（每次 I 帧码率尖峰、发热明显）；交互/积压时按需请求关键帧，不依赖这个周期
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                 setInteger(

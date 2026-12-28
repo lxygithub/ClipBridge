@@ -53,6 +53,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const TIMER_TICK: usize = 1;
 /// 复制/发送后的浮动提示，1.2 秒后自动消失
 const TIMER_HINT: usize = 2;
+/// 投屏拖动中的保活/移动发送节拍（按住鼠标时周期性把光标位置续给手机）
+const TIMER_MIRROR_DRAG: usize = 3;
 
 const CMD_OPEN: usize = 2001;
 const CMD_AUTOSTART: usize = 2003;
@@ -1445,26 +1447,69 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 KillTimer(hwnd, TIMER_HINT);
                 InvalidateRect(hwnd, ptr::null(), 0);
             } else if wp == TIMER_TICK {
+                let on_mirror = (*app).page() == 2;
                 let changed = refresh_rows(&*app, hwnd);
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
                 // 头部（标题/日志入口/状态徽标/热区）每 2 秒重画一次，
-                // 徽标不会因为没失效而一直显示「未连接」
-                let head = RECT {
-                    left: 0,
-                    top: 0,
-                    right: rc.right,
-                    bottom: LIST_TOP - 8,
-                };
-                InvalidateRect(hwnd, &head, 0);
-                if changed {
-                    let rows_area = RECT {
+                // 徽标不会因为没失效而一直显示「未连接」。
+                // 投屏页不刷：整窗重绘会打断正在进行的画面直贴，造成每 2 秒一次的小卡顿。
+                if !on_mirror {
+                    let head = RECT {
                         left: 0,
-                        top: LIST_TOP - 8,
+                        top: 0,
                         right: rc.right,
-                        bottom: rc.bottom,
+                        bottom: LIST_TOP - 8,
                     };
-                    InvalidateRect(hwnd, &rows_area, 0);
+                    InvalidateRect(hwnd, &head, 0);
+                    if changed {
+                        let rows_area = RECT {
+                            left: 0,
+                            top: LIST_TOP - 8,
+                            right: rc.right,
+                            bottom: rc.bottom,
+                        };
+                        InvalidateRect(hwnd, &rows_area, 0);
+                    }
+                }
+            } else if wp == TIMER_MIRROR_DRAG {
+                // 拖动保活：鼠标按住不动时也定期续一段 move，手机端的连续手势才不会超时断掉；
+                // 鼠标移动时这里也负责把最新光标位置补发（WM_MOUSEMOVE 里做即时发送）
+                let active = (*app).mirror_down.lock().unwrap().is_some();
+                if (*app).page() == 2 && (*app).mirror_state() == 2 && active {
+                    let mut pt: POINT = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) != 0 {
+                        ScreenToClient(hwnd, &mut pt);
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                        let cpt = POINT {
+                            x: pt.x.clamp(vid.left, (vid.right - 1).max(vid.left)),
+                            y: pt.y.clamp(vid.top, (vid.bottom - 1).max(vid.top)),
+                        };
+                        let send = {
+                            let mut g = (*app).mirror_down.lock().unwrap();
+                            match g.as_mut() {
+                                Some((last, last_t)) => {
+                                    let dx = (cpt.x - last.x) as i64;
+                                    let dy = (cpt.y - last.y) as i64;
+                                    if dx * dx + dy * dy >= 1 || last_t.elapsed().as_millis() >= 120 {
+                                        *last = cpt;
+                                        *last_t = Instant::now();
+                                        Some(mirror_json_xy("move", &vid, cpt))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            }
+                        };
+                        if let Some(json) = send {
+                            (*app).send_input(&json);
+                        }
+                    }
+                } else if !active {
+                    KillTimer(hwnd, TIMER_MIRROR_DRAG);
                 }
             }
             0
@@ -1537,7 +1582,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             if is_hist && (*app).page() == 2 {
-                // 投屏页不需要列表 hover；拖动过程也不重绘画面
+                // 投屏页：左键按着时把光标位置实时续给手机（拖动/滑动跟手），不重绘本窗
+                if (*app).mirror_state() == 2 {
+                    let pt = POINT {
+                        x: (((lp & 0xFFFF) as i16) as i32),
+                        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                    };
+                    let send = {
+                        let mut g = (*app).mirror_down.lock().unwrap();
+                        match g.as_mut() {
+                            Some((last, last_t)) => {
+                                let dx = (pt.x - last.x) as i64;
+                                let dy = (pt.y - last.y) as i64;
+                                // 位移 >=1px 且距上次发送 >=10ms 才发，避免高频鼠标事件刷爆投屏控制流
+                                if dx * dx + dy * dy >= 1 && last_t.elapsed().as_millis() >= 10 {
+                                    *last = pt;
+                                    *last_t = Instant::now();
+                                    let mut rc: RECT = std::mem::zeroed();
+                                    GetClientRect(hwnd, &mut rc);
+                                    let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                                    Some(mirror_json_xy("move", &vid, pt))
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(json) = send {
+                        (*app).send_input(&json);
+                    }
+                }
                 return 0;
             }
             if is_hist
@@ -1599,7 +1674,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             if is_hist && (*app).page() == 2 && (*app).mirror_state() == 2 {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -1609,8 +1684,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
                 if hit(&vid, pt) {
+                    // 按下就立刻把 down 发给手机（真手指按下：马上有按压反馈），
+                    // 之后的 move 持续续手势、松开再发 up——不再等松开才补一个 tap/drag。
                     *(*app).mirror_down.lock().unwrap() = Some((pt, Instant::now()));
                     SetCapture(hwnd);
+                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 40, None);
+                    (*app).send_input(&mirror_json_xy("down", &vid, pt));
                 }
             }
             0
@@ -1652,27 +1731,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return 0;
                 }
                 if state == 2 {
-                    // 先收尾拖动/点按（有按下记录）
-                    if let Some((down, t0)) = (*app).mirror_down.lock().unwrap().take() {
+                    // 收尾按住/拖动：松开 = up（tap 就是 down+up，drag 是中间不断续 move）
+                    let was_down = (*app).mirror_down.lock().unwrap().take().is_some();
+                    if was_down {
+                        KillTimer(hwnd, TIMER_MIRROR_DRAG);
                         ReleaseCapture();
                         let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
-                        let dx = (pt.x - down.x) as i64;
-                        let dy = (pt.y - down.y) as i64;
-                        if dx * dx + dy * dy < 100 {
-                            // 点按（<10px）
-                            (*app).send_input(&mirror_json_xy("tap", &vid, down));
-                        } else {
-                            let ms = (t0.elapsed().as_millis() as i64).clamp(120, 800);
-                            let vw = (vid.right - vid.left).max(1) as f32;
-                            let vh = (vid.bottom - vid.top).max(1) as f32;
-                            let x1 = ((down.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
-                            let y1 = ((down.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
-                            let x2 = ((pt.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
-                            let y2 = ((pt.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
-                            (*app).send_input(&format!(
-                                "{{\"op\":\"drag\",\"x1\":{x1:.4},\"y1\":{y1:.4},\"x2\":{x2:.4},\"y2\":{y2:.4},\"ms\":{ms}}}"
-                            ));
-                        }
+                        (*app).send_input(&mirror_json_xy("up", &vid, pt));
                         return 0;
                     }
                     if hit(&mirror_blackout_rect(rc.right, rc.bottom), pt) {

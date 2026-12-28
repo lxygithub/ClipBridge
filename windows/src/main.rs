@@ -1142,6 +1142,9 @@ async fn handle_conn(
                             // 不再干等 5 秒的周期关键帧（那样会整屏冻结几秒）。
                             let mut drop_until_key = false;
                             let mut last_key_req: Option<std::time::Instant> = None;
+                            let mut stat_t = std::time::Instant::now();
+                            let mut stat_frames = 0u64;
+                            let mut stat_drops = 0u64;
                             let request_key = |last: &mut Option<std::time::Instant>| {
                                 let now = std::time::Instant::now();
                                 let due = last
@@ -1173,8 +1176,9 @@ async fn handle_conn(
                                             continue;
                                         }
                                     }
-                                } else if batch.len() > 4 {
-                                    // 积压超过 4 帧（20fps 下 >200ms）：丢旧帧，从最近关键帧重新对齐
+                                } else if batch.len() > 8 {
+                                    // 积压超过 8 帧（30fps 下 >260ms）：丢旧帧，从最近关键帧重新对齐
+                                    stat_drops += batch.len() as u64;
                                     match batch.iter().rposition(|p| h264::is_keyframe(p)) {
                                         Some(pos) => start = pos,
                                         None => {
@@ -1188,8 +1192,22 @@ async fn handle_conn(
                                     let (tw, th) = app_dec.mirror_target_size();
                                     dec.decode_scaled(payload, tw, th, |sw, sh, fw, fh, px| {
                                         cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        stat_frames += 1;
                                         app_dec.mirror_frame(sw, sh, fw, fh, px);
                                     });
+                                }
+                                // 每 3 秒打一行：实际解码帧率 + 因积压丢弃的帧数，排查卡顿/积压时不用靠猜
+                                if stat_t.elapsed() >= std::time::Duration::from_secs(3) {
+                                    let secs = stat_t.elapsed().as_secs_f32();
+                                    eprintln!(
+                                        "[mirror] {:.1} fps, queued_drop={} (last batch={})",
+                                        stat_frames as f32 / secs.max(0.001),
+                                        stat_drops,
+                                        batch.len()
+                                    );
+                                    stat_t = std::time::Instant::now();
+                                    stat_frames = 0;
+                                    stat_drops = 0;
                                 }
                             }
                         });

@@ -43,6 +43,9 @@ class MirrorA11yService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MirrorA11y"
+        /** 每段连续手势的时长：电脑端每 ~40ms 续一段、静止时 ~120ms 保活一次，远小于它 */
+        private const val DRAG_SLICE_MS = 450L
+        private const val DRAG_END_MS = 20L
         @Volatile private var instance: MirrorA11yService? = null
         private val main = Handler(Looper.getMainLooper())
 
@@ -76,6 +79,21 @@ class MirrorA11yService : AccessibilityService() {
         val w = sw.toFloat()
         val h = sh.toFloat()
         when (o.optString("op")) {
+            "down" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                startDrag(x, y)
+            }
+            "move" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                dragMove(x, y)
+            }
+            "up" -> {
+                val x = (o.optDouble("x", 0.5) * w).toFloat()
+                val y = (o.optDouble("y", 0.5) * h).toFloat()
+                endDrag(x, y)
+            }
             "tap" -> {
                 val x = (o.optDouble("x", 0.5) * w).toFloat()
                 val y = (o.optDouble("y", 0.5) * h).toFloat()
@@ -149,6 +167,7 @@ class MirrorA11yService : AccessibilityService() {
 
     /** 黑幕是全屏 NOT_TOUCHABLE 的，手势直接注入即可，不再需要切换悬浮窗标志。 */
     private fun dispatchRemote(g: GestureDescription) {
+        if (dragActive) return // 拖动进行中不和它抢手势通道
         if (gestureQueue.size >= 24) return
         gestureQueue.addLast(g)
         if (!gestureBusy) pumpGesture()
@@ -165,6 +184,106 @@ class MirrorA11yService : AccessibilityService() {
         if (!ok) {
             gestureBusy = false
             pumpGesture()
+        }
+    }
+
+    // ---- 实时触摸流：电脑按下/拖动/抬起 → down / move / up，连续手势（continueStroke） ----
+    //
+    // 之前电脑端是松开鼠标才一次性发 tap/drag：拖拽过程中手机完全不动，松开才补一个滑动动画，
+    // 手感就是「不跟手」。这里把一次触摸拆成连续的 stroke 分段：down 立即 dispatch 一个
+    // willContinue=true 的短切片，之后每个 move 用 continueStroke 续上（间隔必须小于切片时长），
+    // up 用 willContinue=false 收尾。这样手机上看到的是真正的实时手指拖动，按下瞬间也有按压反馈。
+    private var dragStroke: GestureDescription.StrokeDescription? = null
+    private var dragLastX = 0f
+    private var dragLastY = 0f
+    private var dragActive = false
+
+    private fun startDrag(x: Float, y: Float) {
+        // 新按下：丢掉之前排队的离散手势，避免队列里排着的滑动和手指冲突
+        gestureQueue.clear()
+        gestureBusy = false
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = try {
+            GestureDescription.StrokeDescription(path, 0, DRAG_SLICE_MS, true)
+        } catch (_: Throwable) {
+            return
+        }
+        val g = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
+        if (ok) {
+            dragStroke = stroke
+            dragLastX = x
+            dragLastY = y
+            dragActive = true
+        }
+    }
+
+    private fun dragMove(x: Float, y: Float) {
+        if (!dragActive) {
+            // down 没派发成功（比如上一手势刚结束）或丢包：从当前位置重新起一个连续 stroke
+            startDrag(x, y)
+            return
+        }
+        var tx = x
+        var ty = y
+        // 原地按住时的保活点：给一个 0.05px 的微小位移，避免零长度 path 被系统拒绝（不可见，不漂移）
+        if (kotlin.math.abs(tx - dragLastX) + kotlin.math.abs(ty - dragLastY) < 0.01f) {
+            tx = x + 0.05f
+            ty = y + 0.05f
+        }
+        val path = Path().apply {
+            moveTo(dragLastX, dragLastY)
+            lineTo(tx, ty)
+        }
+        val next = try {
+            dragStroke?.continueStroke(path, 0, DRAG_SLICE_MS, true)
+        } catch (_: Throwable) {
+            null
+        }
+        if (next == null) {
+            dragActive = false
+            dragStroke = null
+            startDrag(x, y)
+            return
+        }
+        val g = GestureDescription.Builder().addStroke(next).build()
+        val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
+        if (ok) {
+            dragStroke = next
+            dragLastX = tx
+            dragLastY = ty
+        } else {
+            // 上一段已经超时失效：重新起手，保持后续拖动不断
+            dragActive = false
+            dragStroke = null
+            startDrag(x, y)
+        }
+    }
+
+    private fun endDrag(x: Float, y: Float) {
+        if (!dragActive) {
+            // 没收到 down（或拖动中途重启失败）：按一次短点按兜底
+            gestureBusy = false
+            tapAt(x, y, 30L)
+            return
+        }
+        val path = Path().apply {
+            moveTo(dragLastX, dragLastY)
+            lineTo(x, y)
+        }
+        val next = try {
+            dragStroke?.continueStroke(path, 0, DRAG_END_MS, false)
+        } catch (_: Throwable) {
+            null
+        }
+        dragActive = false
+        dragStroke = null
+        if (next != null) {
+            val g = GestureDescription.Builder().addStroke(next).build()
+            val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
+            if (!ok) tapAt(x, y, 30L)
+        } else {
+            tapAt(x, y, 40L)
         }
     }
 
