@@ -2,45 +2,46 @@ package top.ieop.clipbridge
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
+import android.view.Surface
 
 /**
- * 手机 → 电脑的投屏：MediaProjection 录屏 → VirtualDisplay + ImageReader 取帧
- * → JPEG（长边 ≤1200，质量 55）→ Native 写 iroh 投屏流。
+ * 手机 → 电脑的投屏：MediaProjection → VirtualDisplay 直接渲染到 MediaCodec 输入 Surface
+ * → 硬件 H.264 编码（AVC，Surface 输入，无 CPU 像素拷贝/JPEG 压缩）→ Native 写 iroh 投屏流。
  *
- * 只在本机作为控制端发起投屏（PC 请求 → 通知 → Activity 同意录屏）后启动；
- * 帧间隔 ≥110ms（≈9fps），网络写阻塞时自然降帧，不攒帧。
+ * 首帧前把 MediaCodec 输出的 SPS/PPS（csd）拼在第一帧关键帧前面，
+ * 电脑端据此初始化 Media Foundation H.264 解码器。
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
     private const val MAX_LONG_SIDE = 2400
-    private const val FRAME_GAP_MS = 95L
-    private const val JPEG_QUALITY = 74
+    private const val FRAME_RATE = 30
+    private const val BITRATE = 8_000_000
 
     private val lock = Any()
     @Volatile private var running = false
     private var projection: MediaProjection? = null
     private var callback: MediaProjection.Callback? = null
     private var vd: VirtualDisplay? = null
-    private var reader: ImageReader? = null
+    private var encoder: MediaCodec? = null
+    private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     private var outW = 0
     private var outH = 0
     private var sentStart = false
-    private var lastSentAt = 0L
+    private var sentConfig = false
+    @Volatile private var configBytes: ByteArray? = null
     private var appCtx: Context? = null
 
     val isRunning: Boolean get() = running
@@ -64,82 +65,134 @@ object MirrorProjection {
             val w = (((sw * scale).toInt()) and 0x7ffffffe).coerceAtLeast(2)
             val h = (((sh * scale).toInt()) and 0x7ffffffe).coerceAtLeast(2)
 
+            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
+                setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                )
+            }
+            val enc = runCatching {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            }.getOrNull()
+            if (enc == null) {
+                Log.w(TAG, "createEncoderByType failed")
+                runCatching { mp.stop() }
+                return
+            }
+
             val ht = HandlerThread("clipbridge-mirror").apply { start() }
             val cbHandler = Handler(ht.looper)
-            val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            val cb = object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    // Surface 输入模式不需要手动填输入缓冲
+                }
 
-            val cb = object : MediaProjection.Callback() {
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    val csd0 = format.getByteBuffer("csd-0")
+                    val csd1 = format.getByteBuffer("csd-1")
+                    if (csd0 != null) {
+                        val b0 = ByteArray(csd0.remaining()); csd0.get(b0)
+                        configBytes = if (csd1 != null) {
+                            val b1 = ByteArray(csd1.remaining()); csd1.get(b1)
+                            b0 + b1
+                        } else b0
+                    }
+                }
+
+                override fun onOutputBufferAvailable(
+                    codec: MediaCodec,
+                    index: Int,
+                    info: MediaCodec.BufferInfo
+                ) {
+                    val data = try {
+                        val buf = codec.getOutputBuffer(index)
+                        if (buf == null) ByteArray(0) else {
+                            val out = ByteArray(buf.remaining())
+                            buf.get(out)
+                            out
+                        }
+                    } catch (e: Throwable) {
+                        ByteArray(0)
+                    } finally {
+                        runCatching { codec.releaseOutputBuffer(index, false) }
+                    }
+                    if (!running) return
+                    if (data.isEmpty()) return
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        configBytes = data
+                        return
+                    }
+                    if (!sentStart) {
+                        if (!Native.nativeSendMirrorStart(w, h, true)) {
+                            Log.w(TAG, "mirror start failed")
+                            postStop(ctx)
+                            return
+                        }
+                        sentStart = true
+                    }
+                    var out = data
+                    val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    if (!sentConfig) {
+                        val csd = configBytes
+                        if (csd != null && csd.isNotEmpty()) {
+                            if (!key) return // 等第一个带 SPS/PPS 的关键帧
+                            out = csd + data
+                            sentConfig = true
+                        }
+                    }
+                    if (!Native.nativeSendMirrorFrame(out)) {
+                        Log.w(TAG, "mirror frame write failed, stop")
+                        postStop(ctx)
+                    }
+                }
+
+                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    Log.w(TAG, "encoder error: ${e.message}")
+                    postStop(ctx)
+                }
+            }
+
+            val surface = runCatching {
+                enc.setCallback(cb, cbHandler)
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val s = enc.createInputSurface()
+                enc.start()
+                s
+            }.getOrNull()
+            if (surface == null) {
+                Log.w(TAG, "encoder configure failed")
+                runCatching { enc.release() }
+                runCatching { mp.stop() }
+                ht.quitSafely()
+                return
+            }
+
+            val mpCb = object : MediaProjection.Callback() {
                 override fun onStop() {
                     // 系统回收录屏权限 / 用户在状态栏点停止
                     stop(ctx)
                 }
             }
-            runCatching { mp.registerCallback(cb, cbHandler) }
-
-            ir.setOnImageAvailableListener({ r ->
-                if (!running) return@setOnImageAvailableListener
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastSentAt < FRAME_GAP_MS) {
-                    // 还没到下一帧时间：直接丢掉旧帧，下一帧永远是最新的
-                    runCatching { r.acquireLatestImage()?.close() }
-                    return@setOnImageAvailableListener
-                }
-                val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                try {
-                    val plane = image.planes[0]
-                    val rowStride = plane.rowStride
-                    val pixelStride = plane.pixelStride
-                    val buf = plane.buffer
-                    val rowBytes = w * pixelStride
-                    var pixels = ByteArray(w * h * 4)
-                    if (rowStride == rowBytes && pixelStride == 4) {
-                        buf.rewind()
-                        buf.get(pixels, 0, minOf(pixels.size, buf.remaining()))
-                    } else {
-                        val row = ByteArray(rowBytes)
-                        for (y in 0 until h) {
-                            buf.position(minOf(y * rowStride, buf.limit()))
-                            val n = minOf(rowBytes, buf.remaining())
-                            buf.get(row, 0, n)
-                            System.arraycopy(row, 0, pixels, y * rowBytes, n)
-                        }
-                    }
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
-                    pixels = ByteArray(0)
-                    val bos = ByteArrayOutputStream(64 * 1024)
-                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos)) return@setOnImageAvailableListener
-                    bmp.recycle()
-                    val jpeg = bos.toByteArray()
-                    lastSentAt = now
-                    if (!sentStart) {
-                        if (!Native.nativeSendMirrorStart(w, h)) {
-                            Log.w(TAG, "mirror start failed")
-                            stop(ctx)
-                            return@setOnImageAvailableListener
-                        }
-                        sentStart = true
-                    }
-                    if (!Native.nativeSendMirrorFrame(jpeg)) {
-                        Log.w(TAG, "mirror frame write failed, stop")
-                        stop(ctx)
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "frame encode failed: ${e.message}")
-                } finally {
-                    runCatching { image.close() }
-                }
-            }, cbHandler)
+            runCatching { mp.registerCallback(mpCb, cbHandler) }
 
             val display = runCatching {
                 mp.createVirtualDisplay(
                     "ClipBridgeMirror", w, h, dm.densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    ir.surface, null, cbHandler
+                    surface, null, cbHandler
                 )
             }.getOrNull()
             if (display == null) {
-                runCatching { ir.close() }
+                runCatching { enc.stop() }
+                runCatching { enc.release() }
+                runCatching { surface.release() }
                 runCatching { mp.stop() }
                 ht.quitSafely()
                 Log.w(TAG, "createVirtualDisplay failed")
@@ -147,18 +200,30 @@ object MirrorProjection {
             }
 
             projection = mp
-            callback = cb
+            callback = mpCb
             vd = display
-            reader = ir
+            encoder = enc
+            inputSurface = surface
             thread = ht
             handler = cbHandler
             outW = w
             outH = h
             sentStart = false
-            lastSentAt = 0L
+            sentConfig = false
+            configBytes = null
             running = true
             BridgeState.mirrorRunning.value = true
-            Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h}")
+            Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 hw")
+        }
+    }
+
+    private fun postStop(ctx: Context?) {
+        val c = ctx ?: appCtx ?: return
+        val h = handler
+        if (h != null && android.os.Looper.myLooper() == h.looper) {
+            h.post { stop(c) }
+        } else {
+            stop(c)
         }
     }
 
@@ -179,28 +244,22 @@ object MirrorProjection {
         running = false
         BridgeState.mirrorRunning.value = false
         BridgeState.mirrorBlackout.value = false
-        val wasStarted = sentStart || projection != null
-        sentStart = false
-        runCatching { vd?.release() }
-        vd = null
-        runCatching { reader?.close() }
-        reader = null
-        val mp = projection
-        projection = null
-        val cb = callback
-        callback = null
-        if (mp != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cb != null) {
-                runCatching { mp.unregisterCallback(cb) }
-            }
+        val enc = encoder; encoder = null
+        runCatching { vd?.release() }; vd = null
+        runCatching { enc?.stop() }
+        runCatching { enc?.release() }
+        runCatching { inputSurface?.release() }; inputSurface = null
+        projection?.let { mp ->
+            callback?.let { runCatching { mp.unregisterCallback(it) } }
             runCatching { mp.stop() }
         }
-        handler = null
-        runCatching { thread?.quitSafely() }
+        projection = null
+        callback = null
+        thread?.let { runCatching { it.quitSafely() } }
         thread = null
-        if (wasStarted) {
-            // 通知电脑投屏流结束（幂等：流早断了也安全）
-            runCatching { Native.nativeSendMirrorEnd() }
-        }
+        handler = null
+        sentStart = false
+        sentConfig = false
+        configBytes = null
     }
 }

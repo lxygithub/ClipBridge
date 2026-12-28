@@ -27,6 +27,12 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 # 只在设了 RUST_LOG 时初始化，用来看 iroh 内部为什么打不通（QAD/打洞失败的具体原因）
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# PC 端硬件 H.264 解码（Windows Media Foundation MFT）
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

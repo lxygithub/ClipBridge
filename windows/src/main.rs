@@ -8,6 +8,7 @@
 //!   clipbridge recv --peer --relay          调试用：作为对端接收广播
 
 mod clipimg;
+mod h264;
 mod failed;
 mod netif;
 mod queue;
@@ -1056,24 +1057,69 @@ async fn handle_conn(
                         eprintln!("[mirror] bad start {body}");
                         return;
                     }
-                    println!("[mirror] start {w}x{h}");
+                    let codec = it.next().unwrap_or("jpg");
+                    let is_h264 = codec == "h264";
+                    println!("[mirror] start {w}x{h} {codec}");
                     app.mirror_started();
                     let t0 = std::time::Instant::now();
                     let mut frames = 0u64;
+                    // H.264 解码放在独立线程：Media Foundation 的 COM 对象不要求 Send，
+                    // 也能把解码与 tokio/网络读帧解耦（帧永远丢弃旧的，不积压）。
+                    let mut dec_tx: Option<std::sync::mpsc::Sender<Vec<u8>>> = None;
+                    let mut dec_handle: Option<std::thread::JoinHandle<()>> = None;
+                    let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    if is_h264 {
+                        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                        let app_dec = app.clone();
+                        let cnt = decoded.clone();
+                        let jh = std::thread::spawn(move || {
+                            let mut dec = match h264::Decoder::new(w, h) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    eprintln!("[mirror] h264 init failed: {e:#}");
+                                    return;
+                                }
+                            };
+                            while let Ok(payload) = rx.recv() {
+                                for (fw, fh, rgba) in dec.decode(&payload) {
+                                    cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    app_dec.mirror_frame(fw, fh, rgba);
+                                }
+                            }
+                        });
+                        dec_tx = Some(tx);
+                        dec_handle = Some(jh);
+                    }
                     while let Ok(Some((ty, payload))) = protocol::read_frame(&mut recv).await {
                         match ty {
                             protocol::MSG_MIRROR_FRAME => {
-                                if payload.len() > 2 * 1024 * 1024 {
-                                    continue;
-                                }
-                                if let Some(bmp) = clipimg::decode_any(&payload) {
-                                    frames += 1;
-                                    app.mirror_frame(bmp.w, bmp.h, bmp.rgba);
+                                if is_h264 {
+                                    if payload.len() > 8 * 1024 * 1024 {
+                                        continue;
+                                    }
+                                    if let Some(tx) = dec_tx.as_ref() {
+                                        let _ = tx.send(payload);
+                                    }
+                                } else {
+                                    if payload.len() > 2 * 1024 * 1024 {
+                                        continue;
+                                    }
+                                    if let Some(bmp) = clipimg::decode_any(&payload) {
+                                        frames += 1;
+                                        app.mirror_frame(bmp.w, bmp.h, bmp.rgba);
+                                    }
                                 }
                             }
                             protocol::MSG_MIRROR_END => break,
                             _ => {}
                         }
+                    }
+                    if let Some(tx) = dec_tx.take() {
+                        drop(tx);
+                    }
+                    if let Some(jh) = dec_handle.take() {
+                        let _ = jh.join();
+                        frames += decoded.load(std::sync::atomic::Ordering::Relaxed);
                     }
                     let secs = t0.elapsed().as_secs_f32().max(0.001);
                     println!("[mirror] end {frames} frames in {secs:.1}s ({:.1} fps)", frames as f32 / secs);

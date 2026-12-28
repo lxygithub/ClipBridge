@@ -63,9 +63,9 @@ object Native {
     external fun nativePeerOnline(id: String): Boolean
 
     /** 开启投屏发送流（先写 MSG_MIRROR_START，记下画面尺寸）。 */
-    external fun nativeSendMirrorStart(w: Int, h: Int): Boolean
+    external fun nativeSendMirrorStart(w: Int, h: Int, h264: Boolean): Boolean
 
-    /** 写一帧 JPEG 投屏画面；返回 false 表示流断了，采集应立刻停。 */
+    /** 写一帧投屏数据（H.264 码流 / 兼容旧 JPEG）；返回 false 表示流断了，采集应立刻停。 */
     external fun nativeSendMirrorFrame(jpeg: ByteArray): Boolean
 
     /** 结束投屏流。 */

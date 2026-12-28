@@ -1006,13 +1006,13 @@ async fn supervise(sess: Arc<Session>) {
 }
 
 impl Session {
-    /// 开一条新 bi 流写 MSG_MIRROR_START（"宽|高"），流留在 mirror_tx 里给后续帧复用。
-    fn mirror_begin(&self, w: u32, h: u32) -> bool {
+    /// 开一条新 bi 流写 MSG_MIRROR_START（"宽|高|编码"），流留在 mirror_tx 里给后续帧复用。
+    fn mirror_begin(&self, w: u32, h: u32, codec: &str) -> bool {
         rt().block_on(async {
             let conn = { self.conn.lock().unwrap().clone() };
             let Some(conn) = conn else { return false };
             let Ok((mut send, _recv)) = conn.open_bi().await else { return false };
-            let payload = format!("{w}|{h}");
+            let payload = format!("{w}|{h}|{codec}");
             if protocol::write_frame(&mut send, protocol::MSG_MIRROR_START, payload.as_bytes())
                 .await
                 .is_err()
@@ -1580,10 +1580,12 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorStart(
     _class: JObject,
     w: jint,
     h: jint,
+    h264: jboolean,
 ) -> jboolean {
     let sess = slot().lock().unwrap().clone();
+    let codec = if h264 != 0 { "h264" } else { "jpg" };
     match sess {
-        Some(sess) if w > 0 && h > 0 && sess.mirror_begin(w as u32, h as u32) => JNI_TRUE,
+        Some(sess) if w > 0 && h > 0 && sess.mirror_begin(w as u32, h as u32, codec) => JNI_TRUE,
         _ => JNI_FALSE,
     }
 }
@@ -1598,7 +1600,7 @@ pub extern "system" fn Java_top_ieop_clipbridge_Native_nativeSendMirrorFrame(
     let Ok(jpeg) = env.convert_byte_array(&bytes) else {
         return JNI_FALSE;
     };
-    if jpeg.is_empty() || jpeg.len() > 2 * 1024 * 1024 {
+    if jpeg.is_empty() || jpeg.len() > 8 * 1024 * 1024 {
         return JNI_FALSE;
     }
     let sess = slot().lock().unwrap().clone();
