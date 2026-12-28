@@ -46,6 +46,7 @@ object MirrorBlackout {
                     val lp = WindowManager.LayoutParams().apply {
                         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         format = PixelFormat.OPAQUE
+                        alpha = 1.0f
                         flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or

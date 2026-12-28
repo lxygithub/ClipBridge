@@ -297,6 +297,8 @@ pub struct App {
     mirror_ver: std::sync::atomic::AtomicU64,
     /// 是否让手机进入伪熄屏（黑幕）: 0 否 1 是
     mirror_blackout: AtomicIsize,
+    /// 黑屏时的自动亮度补偿增益（平滑值，避免帧间闪烁）
+    mirror_gain: Mutex<f32>,
 }
 
 /// 一帧手机投屏：解码后的 RGBA 像素（w×h×4，自上而下）。
@@ -385,6 +387,7 @@ impl App {
             mirror_down: Mutex::new(None),
             mirror_ver: std::sync::atomic::AtomicU64::new(0),
             mirror_blackout: AtomicIsize::new(0),
+            mirror_gain: Mutex::new(1.0),
         }
     }
 
@@ -1065,6 +1068,7 @@ impl App {
     /// 手机投屏流开始了（网络线程调用）。
     pub fn mirror_started(&self) {
         self.mirror_state.store(2, Ordering::Relaxed);
+        *self.mirror_gain.lock().unwrap() = 1.0;
         self.clear_mirror_frame();
         let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
@@ -1073,9 +1077,54 @@ impl App {
     }
 
     /// 新的一帧解码完成（网络线程调用）：只有仍在投屏状态才收。
-    pub fn mirror_frame(&self, w: u32, h: u32, rgba: Vec<u8>) {
+    ///
+    /// 手机开「手机黑屏」时，部分 ROM（HyperOS 等）会把遮罩或系统 dim 层一起采进画面，
+    /// 导致电脑端整体偏暗；这里在开启黑屏期间按画面亮度自动做增益补偿（上限 5 倍、平滑过渡），
+    /// 黑屏一关就恢复原样，不影响正常投屏画质。
+    pub fn mirror_frame(&self, w: u32, h: u32, mut rgba: Vec<u8>) {
         if self.mirror_state() != 2 {
             return;
+        }
+        if self.mirror_blackout.load(Ordering::Relaxed) == 0 {
+            *self.mirror_gain.lock().unwrap() = 1.0;
+        } else {
+            let n = (w as usize).saturating_mul(h as usize);
+            if n > 0 && rgba.len() >= n * 4 {
+                // 抽样统计亮度直方图，取 98 分位估计画面亮部水平
+                let step = (n / 4000).max(1);
+                let mut hist = [0u32; 64];
+                let mut i = 0usize;
+                while i < n {
+                    let p = &rgba[i * 4..i * 4 + 3];
+                    let l = ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as usize;
+                    hist[((l * 63) / 255).min(63)] += 1;
+                    i += step;
+                }
+                let total: u32 = hist.iter().sum();
+                let mut acc = 0u32;
+                let mut bucket = 63usize;
+                for (b, cnt) in hist.iter().enumerate() {
+                    acc += *cnt;
+                    if (acc as f32) >= total as f32 * 0.98 {
+                        bucket = b;
+                        break;
+                    }
+                }
+                let level = (bucket as f32 + 1.0) * 255.0 / 64.0;
+                let desired = (205.0 / level.max(1.0)).clamp(1.0, 5.0);
+                let mut g = self.mirror_gain.lock().unwrap();
+                *g = *g * 0.72 + desired * 0.28;
+                let gain = *g;
+                if gain > 1.03 {
+                    let g = gain;
+                    for px in rgba.chunks_exact_mut(4) {
+                        for c in &mut px[..3] {
+                            let v = (*c as f32 * g + 0.5) as u32;
+                            *c = v.min(255) as u8;
+                        }
+                    }
+                }
+            }
         }
         self.mirror_ver.fetch_add(1, Ordering::Relaxed);
         *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, rgba });
