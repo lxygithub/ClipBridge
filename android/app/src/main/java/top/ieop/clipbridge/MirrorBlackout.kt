@@ -47,6 +47,10 @@ object MirrorBlackout {
                         type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                         format = PixelFormat.OPAQUE
                         alpha = 1.0f
+                        // 把窗口亮度压到最低：HyperOS 会把悬浮窗按半透明合成，
+                        // 仅靠黑幕盖不严；压亮度后物理屏幕接近全黑。
+                        // 系统 dim 层会被采进投屏流，但 PC 端在黑屏期间有自动亮度增益补偿。
+                        screenBrightness = 0.0f
                         flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -55,9 +59,8 @@ object MirrorBlackout {
                         width = WindowManager.LayoutParams.MATCH_PARENT
                         height = WindowManager.LayoutParams.MATCH_PARENT
                         gravity = Gravity.TOP or Gravity.START
-                        // 注意：绝对不能在这里设 screenBrightness 压低亮度！
-                        // 系统调暗窗口靠的是在所有图层上叠一层半透明黑色 dim layer，
-                        // MediaProjection 会把 dim 层一起采进去，导致电脑端画面跟着变黑看不清。
+                        // 系统调暗窗口会叠一层 dim 层并被 MediaProjection 采入，
+                        // 所以 PC 端黑屏期间会自动做亮度/增益补偿。
                         // 纯黑悬浮窗在 OLED 上黑像素本来就不发光（照样省电），LCD 只是遮光不省背光。
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             layoutInDisplayCutoutMode =

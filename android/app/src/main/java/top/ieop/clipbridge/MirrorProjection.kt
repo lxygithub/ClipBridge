@@ -25,9 +25,9 @@ import java.nio.ByteBuffer
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    private const val MAX_LONG_SIDE = 1200
-    private const val FRAME_GAP_MS = 110L
-    private const val JPEG_QUALITY = 55
+    private const val MAX_LONG_SIDE = 2400
+    private const val FRAME_GAP_MS = 95L
+    private const val JPEG_QUALITY = 74
 
     private val lock = Any()
     @Volatile private var running = false

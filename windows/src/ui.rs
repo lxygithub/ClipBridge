@@ -1079,7 +1079,7 @@ impl App {
     /// 新的一帧解码完成（网络线程调用）：只有仍在投屏状态才收。
     ///
     /// 手机开「手机黑屏」时，部分 ROM（HyperOS 等）会把遮罩或系统 dim 层一起采进画面，
-    /// 导致电脑端整体偏暗；这里在开启黑屏期间按画面亮度自动做增益补偿（上限 5 倍、平滑过渡），
+    /// 导致电脑端整体偏暗；这里在开启黑屏期间按画面亮度自动做增益补偿（上限 10 倍、平滑过渡），
     /// 黑屏一关就恢复原样，不影响正常投屏画质。
     pub fn mirror_frame(&self, w: u32, h: u32, mut rgba: Vec<u8>) {
         if self.mirror_state() != 2 {
@@ -1111,7 +1111,7 @@ impl App {
                     }
                 }
                 let level = (bucket as f32 + 1.0) * 255.0 / 64.0;
-                let desired = (205.0 / level.max(1.0)).clamp(1.0, 5.0);
+                let desired = (205.0 / level.max(1.0)).clamp(1.0, 10.0);
                 let mut g = self.mirror_gain.lock().unwrap();
                 *g = *g * 0.72 + desired * 0.28;
                 let gain = *g;
