@@ -182,7 +182,7 @@ class MirrorA11yService : AccessibilityService() {
             setNodeText(node, cut)
         } else if (k == "enter") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (!node.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)) {
+                if (!node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
                     // 某些老输入框不认 IME_ENTER：退化成在文本后加换行（多行输入框有效）
                     val old = node.text?.toString().orEmpty()
                     if (!setNodeText(node, old + "\n")) Log.w(TAG, "enter failed")

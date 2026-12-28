@@ -316,6 +316,8 @@ private val shortFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
  * 上面是电脑节点，下面是本机；条目挂在中间那条线上，越新越靠上。
  * 断线时线变灰、节点变红，不用点进设置才知道。
  */
+const val MIRROR_CONSENT_ACTION = "top.ieop.clipbridge.MIRROR_CONSENT"
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var prefs: Prefs
@@ -348,7 +350,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleMirrorIntent(intent: Intent?) {
         val action = intent?.action
-        if (action == ACTION_MIRROR_CONSENT || intent?.getBooleanExtra(EXTRA_MIRROR, false) == true) {
+        if (action == MIRROR_CONSENT_ACTION || intent?.getBooleanExtra(EXTRA_MIRROR, false) == true) {
             intent.action = null
             intent.removeExtra(EXTRA_MIRROR)
             Handler(Looper.getMainLooper()).post {
@@ -471,7 +473,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val ACTION_MIRROR_CONSENT = "top.ieop.clipbridge.MIRROR_CONSENT"
         const val EXTRA_MIRROR = "mirror"
         /** 两次「进前台就重建会话」之间的最小间隔 */
         const val RECOVER_GAP_MS = 15_000L

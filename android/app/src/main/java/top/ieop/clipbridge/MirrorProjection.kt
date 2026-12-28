@@ -107,7 +107,7 @@ object MirrorProjection {
                     bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
                     pixels = ByteArray(0)
                     val bos = ByteArrayOutputStream(64 * 1024)
-                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos)) return
+                    if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, bos)) return@setOnImageAvailableListener
                     bmp.recycle()
                     val jpeg = bos.toByteArray()
                     lastSentAt = now
@@ -115,7 +115,7 @@ object MirrorProjection {
                         if (!Native.nativeSendMirrorStart(w, h)) {
                             Log.w(TAG, "mirror start failed")
                             stop(ctx)
-                            return
+                            return@setOnImageAvailableListener
                         }
                         sentStart = true
                     }
