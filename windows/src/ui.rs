@@ -1139,7 +1139,10 @@ impl App {
         }
         self.mirror_ver.fetch_add(1, Ordering::Relaxed);
         *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, rgba });
-        self.notify_mirror_ui();
+        // 后台（文件/日志页）时只更新最新帧不刷 UI，避免干扰文件操作；回到投屏页时自然显示最新帧
+        if self.page() == 2 {
+            self.notify_mirror_ui();
+        }
     }
 
     /// 手机侧结束投屏 / 流断开（网络线程调用）。
@@ -1154,10 +1157,8 @@ impl App {
 
     /// 翻到条目页 / 日志页；两页共用一块列表区，只换数据源。
     pub fn set_page(&self, page: isize) {
-        let prev = self.page();
-        if prev == 2 && page != 2 {
-            self.mirror_stop();
-        }
+        // 离开投屏页不停止投屏：允许一边看文件列表/日志一边保持手机画面推流，
+        // 再点右上角「投屏中」回来即可；只有「停止投屏」按钮或手机端主动停才断。
         self.page.store(page, Ordering::Relaxed);
         self.scroll.store(0, Ordering::Relaxed);
         self.hover.store(-1, Ordering::Relaxed);
@@ -1563,7 +1564,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let state = (*app).mirror_state();
                 // 标题栏胶囊：再点「投屏」= 退出回条目页；点「日志」= 退出并进日志页
                 if hit(&mirror_chip_rect(rc.right), pt) {
+                    let running = state == 2;
                     (*app).set_page(0);
+                    if running {
+                        (*app).set_hint("投屏保持中 · 点右上角「投屏中」可回到画面");
+                    }
                     return 0;
                 }
                 if hit(&log_chip_rect(rc.right), pt) {
@@ -1722,10 +1727,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if (*app).page() == 2 {
                     let state = (*app).mirror_state();
                     if wp == VK_ESCAPE as usize {
-                        if state == 2 {
+                        if state == 1 {
+                            // 还在等授权：Esc 取消请求
                             (*app).mirror_stop();
                         } else {
+                            // 正在投屏：只退回文件列表，不断开投屏
                             (*app).set_page(0);
+                            if state == 2 {
+                                (*app).set_hint("投屏保持中 · 点右上角「投屏中」可回到画面");
+                            }
                         }
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else if state == 2 {
