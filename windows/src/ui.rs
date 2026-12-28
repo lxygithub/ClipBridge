@@ -299,6 +299,8 @@ pub struct App {
     mirror_blackout: AtomicIsize,
     /// 黑屏时的自动亮度补偿增益（平滑值，避免帧间闪烁）
     mirror_gain: Mutex<f32>,
+    /// 是否已有一条待处理的投屏重绘消息（合并 30fps 帧通知，避免消息队列被刷爆导致鼠标键盘无响应）
+    mirror_notify_pending: std::sync::atomic::AtomicBool,
 }
 
 /// 一帧手机投屏：解码后的 RGBA 像素（w×h×4，自上而下）。
@@ -388,6 +390,7 @@ impl App {
             mirror_ver: std::sync::atomic::AtomicU64::new(0),
             mirror_blackout: AtomicIsize::new(0),
             mirror_gain: Mutex::new(1.0),
+            mirror_notify_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1065,15 +1068,23 @@ impl App {
         }
     }
 
+    /// 合并投屏刷新通知：同一时刻只允许队列里有一条 WM_APP_MIRROR。
+    fn notify_mirror_ui(&self) {
+        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        if !self.mirror_notify_pending.swap(true, Ordering::AcqRel) {
+            unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
+        }
+    }
+
     /// 手机投屏流开始了（网络线程调用）。
     pub fn mirror_started(&self) {
         self.mirror_state.store(2, Ordering::Relaxed);
         *self.mirror_gain.lock().unwrap() = 1.0;
         self.clear_mirror_frame();
-        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
-        if !hwnd.is_null() {
-            unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
-        }
+        self.notify_mirror_ui();
     }
 
     /// 新的一帧解码完成（网络线程调用）：只有仍在投屏状态才收。
@@ -1128,10 +1139,7 @@ impl App {
         }
         self.mirror_ver.fetch_add(1, Ordering::Relaxed);
         *self.mirror_frame.lock().unwrap() = Some(MirrorFrame { w, h, rgba });
-        let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
-        if !hwnd.is_null() {
-            unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
-        }
+        self.notify_mirror_ui();
     }
 
     /// 手机侧结束投屏 / 流断开（网络线程调用）。
@@ -1140,10 +1148,7 @@ impl App {
         if self.mirror_state() != 0 {
             self.mirror_state.store(0, Ordering::Relaxed);
             self.set_hint("投屏已结束");
-            let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
-            if !hwnd.is_null() {
-                unsafe { PostMessageW(hwnd, WM_APP_MIRROR, 0, 0) };
-            }
+            self.notify_mirror_ui();
         }
     }
 
@@ -1408,6 +1413,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_MIRROR => {
             if is_hist {
+                (*app).mirror_notify_pending.store(false, Ordering::Release);
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             0

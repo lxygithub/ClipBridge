@@ -1652,7 +1652,10 @@ private fun PeerListScreen(
                     labelColor = Palette.dim,
                     stateLabel = if (pinned.isEmpty()) "默认" else "",
                     active = pinned.isEmpty(),
-                    onClick = { onPick("") }
+                    onClick = {
+                        onPick("")
+                        pinned = prefs.pinnedPeer
+                    }
                 )
                 Spacer(Modifier.height(8.dp))
             }
@@ -1670,7 +1673,10 @@ private fun PeerListScreen(
                     labelColor = if (st == PeerState.Probing) Palette.amber else Palette.dim,
                     stateLabel = peerStateText(st) + if (isPinned) " · 默认" else "",
                     active = isPinned,
-                    onClick = { onPick(p.id) },
+                    onClick = {
+                        onPick(p.id)
+                        pinned = prefs.pinnedPeer
+                    },
                     onRemove = {
                         prefs.forgetPeer(p.id)
                         list = prefs.peerList()
