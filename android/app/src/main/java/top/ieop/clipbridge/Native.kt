@@ -109,4 +109,7 @@ interface BridgeListener {
 
     /** 电脑键鼠事件（JSON）：left/tap/drag 归一化坐标、scroll、key、text。 */
     fun onMirrorInput(json: String) {}
+
+    /** 电脑投屏页切换「手机黑屏 / 点亮屏幕」。 */
+    fun onMirrorBlackout(on: Boolean) {}
 }

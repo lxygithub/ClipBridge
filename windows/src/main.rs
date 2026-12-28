@@ -623,11 +623,17 @@ async fn serve_net(
             let mut img_seq = store.last_seq();
             while let Some(msg) = rx.recv().await {
                 let (seq, text, image) = match msg {
-                    ui::Outgoing::MirrorReq | ui::Outgoing::MirrorStop | ui::Outgoing::Input(_) => {
+                    ui::Outgoing::MirrorReq
+                    | ui::Outgoing::MirrorStop
+                    | ui::Outgoing::Input(_)
+                    | ui::Outgoing::Blackout(_) => {
                         let (ty, payload): (u8, Vec<u8>) = match msg {
                             ui::Outgoing::MirrorReq => (protocol::MSG_MIRROR_REQ, Vec::new()),
                             ui::Outgoing::MirrorStop => (protocol::MSG_MIRROR_STOP, Vec::new()),
                             ui::Outgoing::Input(s) => (protocol::MSG_INPUT, s.into_bytes()),
+                            ui::Outgoing::Blackout(on) => {
+                                (protocol::MSG_BLACKOUT, if on { b"1".to_vec() } else { b"0".to_vec() })
+                            }
                             _ => unreachable!(),
                         };
                         let conns = target_conns(&peers, &app).await;

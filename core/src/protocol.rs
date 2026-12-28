@@ -33,6 +33,8 @@ pub const MSG_MIRROR_FRAME: u8 = 0x33;
 pub const MSG_MIRROR_END: u8 = 0x34;
 /// 电脑 → 手机：键鼠事件，payload 为 JSON（坐标已归一化到 0..1）。
 pub const MSG_INPUT: u8 = 0x40;
+/// 电脑 → 手机：切换手机伪熄屏黑幕，payload "1" 开 / "0" 关。
+pub const MSG_BLACKOUT: u8 = 0x41;
 
 /// 单帧上限，防止恶意/异常 payload 撑爆内存（比 2GB 文件上限小得多，因为大文件走独立流）。
 const MAX_FRAME: usize = 16 * 1024 * 1024;

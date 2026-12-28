@@ -49,6 +49,7 @@ object MirrorProjection {
     fun start(ctx: Context, resultCode: Int, data: Intent) {
         synchronized(lock) {
             if (running) stopLocked()
+            MirrorBlackout.hide(ctx)
             appCtx = ctx.applicationContext
             val mpm = ctx.getSystemService(MediaProjectionManager::class.java) ?: return
             val mp = runCatching { mpm.getMediaProjection(resultCode, data) }.getOrNull() ?: run {
@@ -163,7 +164,9 @@ object MirrorProjection {
     /** 停止投屏并通知电脑（END 帧 + 结束流）。 */
     fun stop(ctx: Context? = null) {
         synchronized(lock) { stopLocked() }
+        SyncService.pendingBlackout = false
         val c = ctx ?: appCtx
+        MirrorBlackout.hide(c)
         if (c != null) {
             Notifier.cancelMirror(c)
             runCatching { Native.nativeSendMirrorEnd() }

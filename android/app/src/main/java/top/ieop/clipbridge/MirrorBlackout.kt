@@ -1,0 +1,96 @@
+package top.ieop.clipbridge
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+
+/**
+ * 投屏时的「伪熄屏」：全屏纯黑、不可触摸的悬浮窗 + 亮度拉到最低 + 保持屏幕常亮。
+ *
+ * 为什么不是真熄屏：普通 App 没有权限在物理屏幕断电后继续让 MediaProjection 出帧
+ * （那是 scrcpy 靠 adb/root 调系统隐藏接口做的事）。这层黑幕盖在上面，
+ * 底层 App 照常渲染、照常被采集，PC 端画面和键鼠注入完全不受影响；
+ * OLED 上黑像素不发光，省电效果接近熄屏。
+ */
+object MirrorBlackout {
+    private const val TAG = "MirrorBlackout"
+    private val main = Handler(Looper.getMainLooper())
+
+    @Volatile private var view: View? = null
+    @Volatile private var showing = false
+
+    fun canDraw(ctx: Context): Boolean =
+        runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)
+
+    fun isShowing(): Boolean = showing
+
+    /** 显示黑幕；没有悬浮窗权限或添加失败返回 false。 */
+    fun show(ctx: Context): Boolean {
+        if (showing) return true
+        if (!canDraw(ctx)) return false
+        val app = ctx.applicationContext
+        val run = {
+            if (showing) true
+            else try {
+                val wm = app.getSystemService(WindowManager::class.java)
+                if (wm == null) false else {
+                    val v = View(app).apply { setBackgroundColor(Color.BLACK) }
+                    val lp = WindowManager.LayoutParams().apply {
+                        type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                        format = PixelFormat.OPAQUE
+                        flags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        width = WindowManager.LayoutParams.MATCH_PARENT
+                        height = WindowManager.LayoutParams.MATCH_PARENT
+                        gravity = Gravity.TOP or Gravity.START
+                        // 亮度压到最低（0.01），黑幕像素本身全黑
+                        screenBrightness = 0.01f
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            layoutInDisplayCutoutMode =
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            layoutInDisplayCutoutMode =
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        }
+                    }
+                    wm.addView(v, lp)
+                    view = v
+                    showing = true
+                    true
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "show failed: ${e.message}")
+                false
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) return run()
+        main.post { run() }
+        return true
+    }
+
+    fun hide(ctx: Context? = null) {
+        val run = {
+            val v = view
+            view = null
+            showing = false
+            if (v != null) {
+                runCatching {
+                    v.context.getSystemService(WindowManager::class.java)?.removeView(v)
+                }.onFailure { Log.w(TAG, "hide failed: ${it.message}") }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) run()
+        else main.post { run() }
+    }
+}

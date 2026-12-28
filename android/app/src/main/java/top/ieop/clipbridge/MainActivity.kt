@@ -318,6 +318,7 @@ private val shortFormat = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
  * 断线时线变灰、节点变红，不用点进设置才知道。
  */
 const val MIRROR_CONSENT_ACTION = "top.ieop.clipbridge.MIRROR_CONSENT"
+const val OVERLAY_PERM_ACTION = "top.ieop.clipbridge.OVERLAY_PERM"
 
 /** AlertDialog 里的 LocalContext 是 ContextThemeWrapper，不是 Activity；一路剥到真正的 MainActivity。 */
 fun Context.findMainActivity(): MainActivity? {
@@ -361,6 +362,18 @@ class MainActivity : ComponentActivity() {
 
     private fun handleMirrorIntent(intent: Intent?) {
         val action = intent?.action
+        if (action == OVERLAY_PERM_ACTION) {
+            intent.action = null
+            runCatching {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }.onFailure { toast(this, "打不开悬浮窗权限页：${it.message}") }
+            return
+        }
         if (action == MIRROR_CONSENT_ACTION || intent?.getBooleanExtra(EXTRA_MIRROR, false) == true) {
             intent.action = null
             intent.removeExtra(EXTRA_MIRROR)
@@ -458,6 +471,8 @@ class MainActivity : ComponentActivity() {
             PendingApk.name = ""
             installApk(this, ref, name)
         }
+        // 刚从悬浮窗权限页回来：若之前点了「手机黑屏」现在有权限了，自动补上
+        runCatching { SyncService.applyPendingBlackout(this) }
         // 前台节奏：更勤的探活，并且立刻踢一次（2.5s 探不通就断开重连，不等一分钟）
         runCatching { Native.nativeSetForeground(true) }
         if (!prefs.isConfigured) return

@@ -295,6 +295,8 @@ pub struct App {
     mirror_down: Mutex<Option<(POINT, Instant)>>,
     /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此重建）
     mirror_ver: std::sync::atomic::AtomicU64,
+    /// 是否让手机进入伪熄屏（黑幕）: 0 否 1 是
+    mirror_blackout: AtomicIsize,
 }
 
 /// 一帧手机投屏：解码后的 RGBA 像素（w×h×4，自上而下）。
@@ -323,6 +325,8 @@ pub enum Outgoing {
     MirrorStop,
     /// 电脑键鼠事件（JSON）发给手机
     Input(String),
+    /// 切换手机伪熄屏（黑幕）
+    Blackout(bool),
 }
 
 impl App {
@@ -380,6 +384,7 @@ impl App {
             mirror_dib: Mutex::new(None),
             mirror_down: Mutex::new(None),
             mirror_ver: std::sync::atomic::AtomicU64::new(0),
+            mirror_blackout: AtomicIsize::new(0),
         }
     }
 
@@ -1014,10 +1019,32 @@ impl App {
     pub fn mirror_stop(&self) {
         let tx = self.sender.lock().unwrap().clone();
         if let Some(tx) = tx {
+            if self.mirror_blackout.load(Ordering::Relaxed) != 0 {
+                let _ = tx.send(Outgoing::Blackout(false));
+            }
             let _ = tx.send(Outgoing::MirrorStop);
         }
+        self.mirror_blackout.store(0, Ordering::Relaxed);
         self.mirror_state.store(0, Ordering::Relaxed);
         self.clear_mirror_frame();
+    }
+
+    pub fn mirror_blackout(&self) -> bool {
+        self.mirror_blackout.load(Ordering::Relaxed) != 0
+    }
+
+    /// 切换手机「伪熄屏」：手机盖一层不可触摸的纯黑全屏悬浮窗并压低亮度，PC 仍能正常看和控制。
+    pub fn toggle_mirror_blackout(&self) {
+        let on = self.mirror_blackout.load(Ordering::Relaxed) == 0;
+        let tx = self.sender.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            if tx.send(Outgoing::Blackout(on)).is_ok() {
+                self.mirror_blackout.store(if on { 1 } else { 0 }, Ordering::Relaxed);
+                if on {
+                    self.set_hint("已请手机黑屏；首次使用需在手机上允许「显示在其他应用上层」");
+                }
+            }
+        }
     }
 
     fn clear_mirror_frame(&self) {
@@ -1060,6 +1087,7 @@ impl App {
 
     /// 手机侧结束投屏 / 流断开（网络线程调用）。
     pub fn mirror_ended(&self) {
+        self.mirror_blackout.store(0, Ordering::Relaxed);
         if self.mirror_state() != 0 {
             self.mirror_state.store(0, Ordering::Relaxed);
             self.set_hint("投屏已结束");
@@ -1516,6 +1544,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                 "{{\"op\":\"drag\",\"x1\":{x1:.4},\"y1\":{y1:.4},\"x2\":{x2:.4},\"y2\":{y2:.4},\"ms\":{ms}}}"
                             ));
                         }
+                        return 0;
+                    }
+                    if hit(&mirror_blackout_rect(rc.right, rc.bottom), pt) {
+                        (*app).toggle_mirror_blackout();
+                        InvalidateRect(hwnd, ptr::null(), 0);
                         return 0;
                     }
                     if hit(&mirror_stop_rect(rc.right, rc.bottom), pt) {
@@ -2033,6 +2066,17 @@ fn mirror_stop_rect(width: i32, height: i32) -> RECT {
         top: r.bottom - 12 - 28,
         right: r.right - 16,
         bottom: r.bottom - 12,
+    }
+}
+
+/// 投屏页「手机黑屏 / 点亮屏幕」按钮（停止投屏左边）。
+fn mirror_blackout_rect(width: i32, height: i32) -> RECT {
+    let stop = mirror_stop_rect(width, height);
+    RECT {
+        left: stop.left - 8 - 104,
+        top: stop.top,
+        right: stop.left - 8,
+        bottom: stop.bottom,
     }
 }
 
@@ -2847,7 +2891,7 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
             RECT {
                 left: area.left + 16,
                 top: area.bottom - 40,
-                right: area.right - 112,
+                right: area.right - 236,
                 bottom: area.bottom - 12,
             },
             small_font(),
@@ -2862,6 +2906,23 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
             stop,
             small_font(),
             C_AMBER,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        let bo = mirror_blackout_rect(w, h);
+        let bo_on = app.mirror_blackout();
+        fill_round(
+            hdc,
+            bo,
+            if bo_on { 0x002B_4314 } else { C_PANEL },
+            if bo_on { C_TEAL } else { C_BORDER },
+            6,
+        );
+        text_in(
+            hdc,
+            if bo_on { "点亮屏幕" } else { "手机黑屏" },
+            bo,
+            small_font(),
+            if bo_on { C_TEAL } else { C_DIM },
             DT_CENTER | DT_SINGLELINE | DT_VCENTER,
         );
         return;

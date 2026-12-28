@@ -216,27 +216,59 @@ object Notifier {
         runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(MIRROR_REQ_ID) }
     }
 
-    /** 投屏进行中的常驻通知：带「停止」按钮，避免用户忘了还在录屏。 */
-    fun showMirrorRunning(ctx: Context) {
+    /** 投屏进行中的常驻通知：带「手机黑屏 / 点亮屏幕」和「停止投屏」按钮。 */
+    fun showMirrorRunning(ctx: Context, blackout: Boolean = false) {
         val stop = PendingIntent.getService(
             ctx, 7,
             Intent(ctx, SyncService::class.java).setAction(SyncService.ACTION_STOP_MIRROR),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val toggle = PendingIntent.getService(
+            ctx, 8,
+            Intent(ctx, SyncService::class.java).setAction(SyncService.ACTION_TOGGLE_BLACKOUT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val n = Notification.Builder(ctx, CH_SERVICE)
             .setSmallIcon(R.drawable.ic_shortcut_clip)
             .setContentTitle("正在投屏到电脑")
-            .setContentText("电脑可查看并操作本机屏幕")
+            .setContentText(if (blackout) "手机已黑屏（伪熄屏）· 电脑仍可操作" else "电脑可查看并操作本机屏幕")
             .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(
+                    null,
+                    if (blackout) "点亮屏幕" else "手机黑屏",
+                    toggle
+                ).build()
+            )
             .addAction(Notification.Action.Builder(null, "停止投屏", stop).build())
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(MIRROR_ID, n)
+    }
+
+    /** 点「手机黑屏」但缺悬浮窗权限：挂一条通知，点它去系统授权页。 */
+    fun showOverlayNeeded(ctx: Context) {
+        val open = PendingIntent.getActivity(
+            ctx, 9,
+            Intent(ctx, MainActivity::class.java)
+                .setAction(OVERLAY_PERM_ACTION)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(ctx, CH_TEXT)
+            .setSmallIcon(R.drawable.ic_shortcut_clip)
+            .setContentTitle("手机黑屏需要「显示在其他应用上层」权限")
+            .setContentText("点这里去开启，再回来点通知栏的「手机黑屏」")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        ctx.getSystemService(NotificationManager::class.java).notify(MIRROR_REQ_ID, n)
     }
 
     fun cancelMirror(ctx: Context) {
         runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(MIRROR_ID) }
         cancelMirrorRequest(ctx)
     }
+
 
     /** 常驻通知：显示连接状态。 */
     fun serviceNotification(ctx: Context, state: String = "启动中"): Notification {

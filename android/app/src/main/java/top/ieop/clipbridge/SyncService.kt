@@ -190,6 +190,12 @@ class SyncService : Service(), BridgeListener {
 
         if (intent?.action == ACTION_STOP_MIRROR) {
             MirrorProjection.stop(this)
+            MirrorBlackout.hide(this)
+            return START_STICKY
+        }
+
+        if (intent?.action == ACTION_TOGGLE_BLACKOUT) {
+            toggleBlackout()
             return START_STICKY
         }
 
@@ -397,10 +403,51 @@ class SyncService : Service(), BridgeListener {
 
     override fun onMirrorStop() {
         MirrorProjection.stop(this)
+        MirrorBlackout.hide(this)
+        pendingBlackout = false
     }
 
     override fun onMirrorInput(json: String) {
         MirrorA11yService.handleInput(json)
+    }
+
+    /** 电脑投屏页点了「手机黑屏 / 点亮屏幕」。 */
+    override fun onMirrorBlackout(on: Boolean) {
+        Handler(Looper.getMainLooper()).post {
+            if (on) {
+                if (!MirrorProjection.isRunning) return@post
+                if (MirrorBlackout.show(this)) {
+                    pendingBlackout = false
+                    Notifier.showMirrorRunning(this, true)
+                } else if (!MirrorBlackout.canDraw(this)) {
+                    pendingBlackout = true
+                    Notifier.showOverlayNeeded(this)
+                }
+            } else {
+                pendingBlackout = false
+                MirrorBlackout.hide(this)
+                if (MirrorProjection.isRunning) Notifier.showMirrorRunning(this, false)
+            }
+        }
+    }
+
+    /** 通知栏「手机黑屏 / 点亮屏幕」按钮。 */
+    private fun toggleBlackout() {
+        if (MirrorBlackout.isShowing()) {
+            MirrorBlackout.hide(this)
+            if (MirrorProjection.isRunning) Notifier.showMirrorRunning(this, false)
+            return
+        }
+        if (!MirrorProjection.isRunning) return
+        if (!MirrorBlackout.canDraw(this)) {
+            pendingBlackout = true
+            Notifier.showOverlayNeeded(this)
+            return
+        }
+        if (MirrorBlackout.show(this)) {
+            pendingBlackout = false
+            Notifier.showMirrorRunning(this, true)
+        }
     }
 
     override fun onFileSent(name: String, ok: Boolean) {
@@ -445,6 +492,7 @@ class SyncService : Service(), BridgeListener {
         const val ACTION_WAKE = "top.ieop.clipbridge.WAKE"
         const val ACTION_START_MIRROR = "top.ieop.clipbridge.START_MIRROR"
         const val ACTION_STOP_MIRROR = "top.ieop.clipbridge.STOP_MIRROR"
+        const val ACTION_TOGGLE_BLACKOUT = "top.ieop.clipbridge.TOGGLE_BLACKOUT"
         const val EXTRA_MIRROR_CODE = "mirror_code"
         const val EXTRA_MIRROR_DATA = "mirror_data"
 
@@ -464,6 +512,19 @@ class SyncService : Service(), BridgeListener {
         /** App 是否在前台：MainActivity 的 onResume/onPause 维护 */
         @Volatile
         var appVisible = false
+
+        /** 电脑/通知栏已请求黑屏、但当时还没给悬浮窗权限：授权回来（onResume）自动补上 */
+        @Volatile
+        var pendingBlackout = false
+
+        fun applyPendingBlackout(ctx: Context) {
+            if (!pendingBlackout || !MirrorProjection.isRunning) return
+            if (!MirrorBlackout.canDraw(ctx)) return
+            if (MirrorBlackout.show(ctx)) {
+                pendingBlackout = false
+                Notifier.showMirrorRunning(ctx, true)
+            }
+        }
         private const val WAKE_REQUEST = 1001
 
         /** 换了目标电脑：断开旧连接、按新配置重来。 */

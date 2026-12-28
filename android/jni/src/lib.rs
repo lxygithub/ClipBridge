@@ -298,6 +298,22 @@ impl Session {
         let _ = env.call_method(self.cb.as_obj(), "onMirrorStop", "()V", &[]);
     }
 
+    /// 电脑要求切换手机黑屏（伪熄屏）。
+    fn notify_mirror_blackout(&self, on: bool) {
+        if !self.current() {
+            return;
+        }
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.call_method(
+            self.cb.as_obj(),
+            "onMirrorBlackout",
+            "(Z)V",
+            &[JValue::Bool(on as u8)],
+        );
+    }
+
     /// 电脑键鼠事件（JSON 字符串）：交给无障碍服务注入手势/文本。
     fn notify_input(&self, json: &str) {
         if !self.current() {
@@ -774,6 +790,11 @@ async fn pump_conn(sess: Arc<Session>, conn: Connection) {
                 protocol::MSG_INPUT => {
                     let body = String::from_utf8_lossy(&payload).to_string();
                     sess.notify_input(&body);
+                    let _ = send.finish();
+                }
+                protocol::MSG_BLACKOUT => {
+                    let on = payload.first().map(|b| *b == b'1').unwrap_or(false);
+                    sess.notify_mirror_blackout(on);
                     let _ = send.finish();
                 }
                 protocol::MSG_FILE_OFFER => match serde_json::from_slice::<transfer::Offer>(&payload) {
