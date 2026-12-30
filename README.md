@@ -8,6 +8,7 @@ Windows ↔ Android 的剪贴板 / 文件直传工具。传输走 [iroh](https:/
 - 文本、文件都双向；文件带 `.part` 断点续传 + SHA256 校验 + 同名不覆盖
 - 单列表双向时间线：文本行点一下即复制，文件行右侧有「打开所在目录」；行边框按方向着色，**发 = 琥珀 `#F5B95B`，收 = 青 `#7BD3C0`**（与手机端同一套语义）
 - 两端都显示设备名：电脑标题下 `已连接 · 小米 15`，手机节点卡显示电脑主机名，列表行标 `发给 xxx / 来自 xxx`
+- **可选投屏（电脑操控手机）**：手机授权录屏后，画面经 iroh P2P 直传到电脑投屏页，键鼠/滚轮/键盘实时操作；不依赖 ADB 或 USB
 
 ## 当前能力
 
@@ -28,6 +29,10 @@ Windows ↔ Android 的剪贴板 / 文件直传工具。传输走 [iroh](https:/
 | 手机端历史持久化（`filesDir/history.json`，200 条） | ✅ |
 | 多台电脑配对（手机端记住每次连上的电脑，设置页一键切换） | ✅ |
 | 多台手机在线时电脑端可指定收件方：窗口「发给」一行切「全部 / 某台」，文本、图片、`outbox/` 文件都按选中目标走 | ✅ |
+| 投屏：MediaProjection 录屏 → H.264 硬件编码 → iroh P2P 直传 → 电脑解码显示（不用 ADB / USB） | ✅ |
+| 投屏操控：左键点按/拖动、按住=长按、右键=返回（长按=长按）、滚轮连续滚动、键盘输入文字 | ✅ |
+| 投屏页自动适配手机屏幕比例（竖屏窗居中），电脑端可切换「手机黑屏 / 点亮屏幕」（伪熄屏黑幕） | ✅ |
+| 投屏诊断：两端每 2~3 秒统计 `fps / enclat / i2c / inlat / a11y` 写进 `serve.log` | ✅ |
 | 自建 relay（跨网大文件只有几十 KB/s） | ⬜ 可选 |
 
 ## 架构
@@ -44,12 +49,33 @@ Android (SyncService + Rust core .so)  ──iroh/QUIC──►  Windows (clipbr
   - `HISTORY 0x06`：电脑握手后甩一份最近 200 条文本快照 `{"items":[[seq,text,mtime],...]}`，手机静默合并进时间线（补发只发 `>last_seq`，本地历史空了会永远补不回来）
   - `ACK 0x20` / `PING 0x21`
   - `FILE_OFFER 0x10` / `ACCEPT 0x11` / `REJECT 0x12` / `COMPLETE 0x13` / `PAUSE 0x14` / `RESUME 0x15` / `CANCEL 0x16` / `DATA 0x17`
+  - **投屏**（手机开一条独立 bi 流推流；键鼠走每台手机一条常驻控制流，电脑连上即预建）：
+    `MIRROR_REQ 0x30`（电脑请求投屏）/ `MIRROR_STOP 0x31` / `MIRROR_START 0x32`（流首帧 `宽|高|h264`）/
+    `MIRROR_FRAME 0x33`（H.264 帧）/ `MIRROR_END 0x34` / `MIRROR_KEYFRAME 0x35`（解码积压时按需要 IDR）/
+    `MIRROR_STAT 0x36`（手机侧统计 JSON，每 2s）
+  - **操控**：`INPUT 0x40`（JSON：`down/move/up/tap/long/scroll/key/text`，坐标归一化 0..1）/
+    `BLACKOUT 0x41`（电脑切手机伪熄屏）/ `BLACKOUT_STATE 0x42`（手机回传黑幕状态）
 - **发现**：`presets::N0`（`dns.iroh.link`），只凭 `EndpointId` 就能连；relay 区域会变，不写死
 - **不丢**：电脑端每条文本落 `store/items/<seq>.txt`，手机 `HELLO` 带 `last_seq` 触发补发
 - **不回推**：写剪贴板时用自实现 `OpenClipboard/SetClipboardData`，不参与自身发送循环
 
 完整设计（需求矩阵、协议表、文件传输状态机、风险清单）见 [`docs/architecture.md`](docs/architecture.md)；
 UI 方向稿见 [`design/design-demos/`](design/design-demos/)。
+
+## 投屏（电脑操控手机）
+
+1. 手机装好 APK 后，在系统设置里开启无障碍服务 **ClipBridge 投屏控制**（用于注入手势/文字），并允许「显示在其他应用上层」（用于手机黑幕）
+2. 电脑端切到「投屏」页点 **开始投屏** → 手机收到通知，点开并允许录屏 → 授权后手机自动退回后台/桌面，电脑窗口自动变成手机屏幕比例
+3. 操控方式：左键点按 / 按住拖动、**按住左键不动 = 长按**；右键 = 返回，**右键按住 = 长按**；滚轮 = 连续滚动（每格约 3.5% 屏高，停住再抬手不触发惯性）；键盘可直接输入文字
+4. 右下角 **手机黑屏 / 点亮屏幕** 由电脑端切换（伪熄屏：全屏黑幕不可触摸，底层照常渲染和采集）；手机按电源键也会撤掉黑幕并同步状态
+5. 离开投屏页不中断推流，点右上角「投屏中」可回到画面；只有「停止投屏」或手机端停止才断开
+
+实现要点：
+
+- 手机端：`MediaProjection` + `VirtualDisplay` → `MediaCodec` 硬件编码（576×1280、约 60fps 跟随虚拟屏出帧、8Mbps VBR、8s 周期关键帧 + 按需 IDR）；帧发送在独立线程 + 有界队列，网络抖动不卡编码回调，溢出时丢到下一个关键帧并主动要 IDR
+- 输入注入：无障碍 `dispatchGesture` + `continueStroke`（普通 App 无 ADB/root 权限）。按 RustDesk 的做法**每收到一个 move 立刻续一段，时长 = 距上一段的真实耗时**，由系统在段内按屏幕刷新率插值；输入处理在独立 `HandlerThread`，连续 move 只保留最新一条；滚轮用一根虚拟手指连续滑到目标位移，静止后再抬起
+- 电脑端：Media Foundation 解 H.264，NV12 **一步缩放到窗口尺寸并转 BGRA**（定点倒数表，约 3.6ms/帧）；帧到达只 1:1 BitBlt 画面区，不重画整窗；解码积压 >60 帧才丢到最近关键帧并向手机要 IDR
+- 诊断：`serve.log` 里电脑端每 3 秒一行 `[mirror] fps kf recv in blit qdrop inlat rtot`，手机端每 2 秒一行 `[mirror-phone] {"enc","sent","kf","drop","q","enclat","i2c","a11y","a11yq","pkg"}`
 
 ## 目录
 
@@ -70,10 +96,11 @@ docs/          架构文档
 | 文件 | 说明 |
 |---|---|
 | `dist/clipbridge.exe` | Windows x64，单文件无运行时依赖，约 16 MB |
-| `dist/clipbridge.apk` | Android arm64 debug 包，约 40 MB，覆盖安装用 `adb install -r` |
+| `dist/clipbridge.apk` | Android arm64 debug 包，约 25 MB，覆盖安装用 `adb install -r`（或手机文件管理器手动覆盖） |
 
 > debug 包带调试符号、体积偏大；正式自用不影响功能。注意 APK 换了签名/包名之外的任何东西都不用重配对，
 > 但重新编译后 `EndpointId` 保持不变（身份在 `endpoint.key` 里，不在 APK 里）。
+> 两端支持用 `CLIPBRIDGE_BUILD=时间戳-短提交号` 环境变量把构建戳烧进二进制（APK 显示在设置页底部），方便确认手机装的是不是最新包。
 
 ## 快速上手
 
@@ -163,6 +190,8 @@ Gradle 不读 Windows 系统代理，走代理时在 `android/gradle.properties`
 - 单条文本超过 64KB 不采集（控制面不塞大 payload）
 - 未做额外鉴权：能连上就信任（`EndpointId` 即身份，白名单待做）
 - 官方 relay 跨网带宽很低（北京↔手机实测 25–70 KB/s），打洞没成时大文件只能靠反复续传慢慢补齐（数据不会错，但慢）
+- 投屏操控依赖手机无障碍服务注入手势（普通 App 没有 ADB 权限，无法像 scrcpy 那样注入原始触摸事件），延迟比 scrcpy 略高；「手机黑屏」是悬浮黑幕的伪熄屏，不是真正断电熄屏（真熄屏需系统隐藏接口/root）
+- 投屏画质/帧率在 `MirrorProjection.kt` 顶部的 `MAX_LONG_SIDE / FRAME_RATE / BITRATE` 常量里，长屏手机或发热明显时可自行调低
 
 ## 开发
 
@@ -180,7 +209,8 @@ cargo run -p clipbridge -- info --diag       # NAT / relay 体检
 - [x] M3 双端 UI 改版（手动发送、单列表、日志同窗、设备名、方向配色）
 - [x] M4 手机端历史持久化、多台电脑配对
 - [x] M5 图片剪贴板（DIB → PNG）
-- [ ] M6 自建 relay（可选，改善跨网带宽）
+- [x] M6 投屏操控（MediaProjection + H.264 硬编 + iroh P2P 直传；键鼠/滚轮/键盘注入、手机黑幕控制）
+- [ ] M7 自建 relay（可选，改善跨网带宽）
 
 ## License
 

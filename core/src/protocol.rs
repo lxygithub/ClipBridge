@@ -27,11 +27,11 @@ pub const MSG_MIRROR_REQ: u8 = 0x30;
 pub const MSG_MIRROR_STOP: u8 = 0x31;
 /// 投屏流首帧：`payload` = "<宽>|<高>"；同一条 bi 流后面紧跟若干 MSG_MIRROR_FRAME。
 pub const MSG_MIRROR_START: u8 = 0x32;
-/// 投屏帧：payload = 单张 JPEG 字节。
+/// 投屏帧：payload = 一帧编码数据（H.264 时为单个访问单元；旧版 JPEG 路径仍兼容）。
 pub const MSG_MIRROR_FRAME: u8 = 0x33;
 /// 手机 → 电脑：投屏结束（用户主动停、或系统收回录屏权限）。
 pub const MSG_MIRROR_END: u8 = 0x34;
-/// 电脑 → 手机：要求编码器立刻出一个关键帧（解码端丢帧/积压后重新对齐，不用等 5 秒周期关键帧）。
+/// 电脑 → 手机：要求编码器立刻出一个关键帧（解码端丢帧/积压后重新对齐，不用等周期关键帧）。
 pub const MSG_MIRROR_KEYFRAME: u8 = 0x35;
 /// 手机 → 电脑：投屏诊断统计 JSON（每 2s 一条：编码/发送/丢帧/关键帧/无障碍注入），电脑端打进日志。
 pub const MSG_MIRROR_STAT: u8 = 0x36;

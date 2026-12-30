@@ -13,8 +13,12 @@
 | `CopyReceiver` | 通知「复制」按钮 → 写剪贴板 |
 | `CopyTrampoline` | 写失败的兜底（NoDisplay Activity） |
 | `Notifier` | 三条通道：`clip_text` LOW / `clip_file` LOW / `service_alive` MIN |
-| `Native` / `BridgeListener` | JNI 桥，Rust 侧回调 `onClipText` / `onState` |
+| `Native` / `BridgeListener` | JNI 桥，Rust 侧回调 `onClipText` / `onState` / `onMirrorInput` |
+| `MirrorProjection` | 投屏录制：MediaProjection → VirtualDisplay → MediaCodec H.264 硬件编码，独立线程发帧 |
+| `MirrorA11yService` | 无障碍服务「ClipBridge 投屏控制」：`dispatchGesture` 注入点按/拖动/长按/滚动与文字输入（输入专用线程） |
+| `MirrorBlackout` | 投屏伪熄屏：全屏不可触摸黑幕悬浮窗（由电脑端 RPC 切换） |
 | `res/xml/shortcuts.xml` | 长按图标的两项快捷方式（发剪贴板 / 发文件） |
+| `res/xml/mirror_a11y.xml` | 无障碍服务声明（手势 + 输入框文本，不读取其他窗口内容） |
 
 ## 编译
 

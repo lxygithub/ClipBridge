@@ -17,3 +17,6 @@ dist/*.tmp
 
 # 本地下载的构建产物
 /dist/
+
+# 工作区本地记忆（.workbuddy/memory 等）
+/.workbuddy/
