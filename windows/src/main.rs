@@ -1208,6 +1208,7 @@ async fn handle_conn(
                                             drop_until_key = false;
                                         }
                                         None => {
+                                            stat_drops += batch.len() as u64;
                                             request_key(&mut last_key_req);
                                             continue;
                                         }
@@ -1216,26 +1217,30 @@ async fn handle_conn(
                                     // 积压超过 60 帧（100fps 下 >0.6s）才丢旧帧跳关键帧。之前阈值 24 太敏感：
                                     // 一次几百毫秒的到达抖动就会触发「丢帧→要 IDR→等大关键帧」，切页瞬间白卡一下。
                                     // 解码本身每帧只要 1~2ms，几十帧的窟窿直接按序追完更平滑。
-                                    stat_drops += batch.len() as u64;
                                     match batch.iter().rposition(|p| h264::is_keyframe(p)) {
                                         Some(pos) => start = pos,
                                         None => {
+                                            stat_drops += batch.len() as u64;
                                             drop_until_key = true;
                                             request_key(&mut last_key_req);
                                             continue;
                                         }
                                     }
                                 }
-                                for payload in &batch[start..] {
-                                    stat_bytes += payload.len() as u64;
-                                    stat_total += 1;
-                                    if h264::is_keyframe(payload) {
-                                        stat_kf += 1;
+                                stat_drops += start as u64;
+                                // 短抖动仍逐帧显示。积压时每追至多 6 帧就呈现一次，避免长时间停在旧画面。
+                                let pending = &batch[start..];
+                                let group_size = if pending.len() <= 2 { 1 } else { 6 };
+                                for group in pending.chunks(group_size) {
+                                    for payload in group {
+                                        stat_bytes += payload.len() as u64;
+                                        stat_total += 1;
+                                        if h264::is_keyframe(payload) {
+                                            stat_kf += 1;
+                                        }
                                     }
                                     let (tw, th) = app_dec.mirror_target_size();
-                                    dec.decode_scaled(payload, tw, th, |sw, sh, fw, fh, px| {
-                                        cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        stat_frames += 1;
+                                    let n = dec.decode_scaled(group, tw, th, |sw, sh, fw, fh, px| {
                                         app_dec.mirror_frame(sw, sh, fw, fh, px);
                                         // 输入→画面延迟：从最早一条未响应输入到这一帧解码完成
                                         let pend = ui::PENDING_INPUT_AT.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1254,6 +1259,8 @@ async fn handle_conn(
                                             }
                                         }
                                     });
+                                    cnt.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                                    stat_frames += n as u64;
                                 }
                                 // 每 3 秒打一行：解码帧率/关键帧数/收包量/发出的键鼠事件/UI 贴图次数/积压丢帧/输入→首帧延迟
                                 if stat_t.elapsed() >= std::time::Duration::from_secs(3) {

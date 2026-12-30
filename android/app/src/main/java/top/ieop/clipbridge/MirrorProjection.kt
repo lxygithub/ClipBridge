@@ -9,6 +9,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -22,32 +23,86 @@ import java.util.concurrent.TimeUnit
  * 手机 → 电脑的投屏：MediaProjection → VirtualDisplay 直接渲染到 MediaCodec 输入 Surface
  * → 硬件 H.264 编码（AVC，Surface 输入，无 CPU 像素拷贝/JPEG 压缩）→ Native 写 iroh 投屏流。
  *
- * 首帧前把 MediaCodec 输出的 SPS/PPS（csd）拼在第一帧关键帧前面，
- * 电脑端据此初始化 Media Foundation H.264 解码器。
+ * 关键帧携带 MediaCodec 输出的 SPS/PPS，队列溢出后电脑端仍能独立初始化解码器。
  *
  * 低延迟要点：
  * - 编码器**常开**，不再做「静止自动挂起 + 低频探测」：挂起判定（P 帧字节数）稍有不慎就会把
  *   打字/小范围变化当成静止，表现为操作后几百毫秒才出帧；每次恢复还要等关键帧，交互明显发粘。
- *   静止画面本身 P 帧很小、码率极低，20fps 常开的发热可以接受。
  * - 帧的**网络写**放在独立发送线程 + 有界队列里：写流阻塞/抖动不会卡住 MediaCodec 回调线程
  *   （否则编码器输出缓冲释放不及时，整条管线都会停顿）。队列满时清空旧帧并向编码器要一个
  *   关键帧（PC 端也能按需发来关键帧请求），保证延迟不累积。
  */
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
-    // 参考 scrcpy 的取向：屏幕在动就按显示节奏出帧（60fps）、给足码率，不靠降帧率/丢帧省资源。
-    // 长边 1280（1080x2400 → 576x1280，均为 16 倍数、比例与屏幕一致）：
-    // PC 端投屏窗按手机比例自适应后画面区只有 350~450px 宽，720x1600 编码纯属浪费；
-    // 576x1280 像素少 36%，全屏切换动画/快速滚动时编码器不堆积（之前 enclat 会飙到 100~230ms，画面一顿一顿）。
-    private const val MAX_LONG_SIDE = 1280
     private const val FRAME_RATE = 60
-    // 8Mbps（scrcpy 默认）：整屏切换动画/高速滚动时 VBR 有足够余量，编码器不会因为攒帧排队
-    // （6M 时切页瞬间 enclat 会飙到 240~254ms，画面卡 0.25s）；静止页面几乎不发数据。
-    private const val BITRATE = 8_000_000
-    // 发送队列最多攒几帧（60fps 下 12 帧 = 200ms）：只用来吸收网络/调度抖动
+    private const val HD_OPERATING_RATE = 90
     private const val SEND_QUEUE_FRAMES = 12
+    private const val BASE_BITRATE = 8_000_000
+    private const val HD_BITRATE = 12_000_000
 
-    private class OutFrame(val data: ByteArray, val key: Boolean)
+    private data class Profile(val width: Int, val height: Int, val bitrate: Int)
+    private class EncoderInput(val codec: MediaCodec, val surface: Surface, val profile: Profile)
+
+    private fun profile(sw: Int, sh: Int, limit: Int, bitrate: Int): Profile {
+        val scale = minOf(1f, limit.toFloat() / maxOf(sw, sh))
+        // 取最近的 16 像素宏块，避免向上取整给长屏增加黑边。
+        fun aligned(side: Int) = ((side * scale + 8).toInt() / 16).coerceAtLeast(1) * 16
+        return Profile(aligned(sw), aligned(sh), bitrate)
+    }
+
+    private fun supportsHd(codec: MediaCodec, hd: Profile): Boolean = runCatching {
+        val info = codec.codecInfo
+        if (Build.VERSION.SDK_INT < 29 || !info.isHardwareAccelerated) return@runCatching false
+        val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+            ?: return@runCatching false
+        // 高刷新率手机实测有超过 60fps 的突发，给快速滚动预留 50% 吞吐余量。
+        val rate = HD_OPERATING_RATE.toDouble()
+        caps.bitrateRange.contains(hd.bitrate) &&
+            caps.areSizeAndRateSupported(hd.width, hd.height, rate) &&
+            (caps.getAchievableFrameRatesFor(hd.width, hd.height)?.upper ?: rate) >= rate
+    }.getOrDefault(false)
+
+    private fun openEncoder(
+        sw: Int, sh: Int, handler: Handler, callback: (Profile) -> MediaCodec.Callback
+    ): EncoderInput? {
+        val base = profile(sw, sh, 1280, BASE_BITRATE)
+        val hd = profile(sw, sh, 1600, HD_BITRATE)
+        var tryHd = hd.width > base.width || hd.height > base.height
+        while (true) {
+            val codec = runCatching {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            }.getOrNull() ?: return null
+            val selected = if (tryHd && supportsHd(codec, hd)) hd else base
+            var surface: Surface? = null
+            try {
+                val format = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC, selected.width, selected.height
+                ).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, selected.bitrate)
+                    // HyperOS 上 KEY_MAX_FPS_TO_ENCODER 会误丢动画帧，跟随虚拟屏实际出帧。
+                    setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                    if (selected == hd) setInteger(MediaFormat.KEY_OPERATING_RATE, HD_OPERATING_RATE)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 8)
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                }
+                codec.setCallback(callback(selected), handler)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface = codec.createInputSurface()
+                codec.start()
+                return EncoderInput(codec, surface, selected)
+            } catch (e: Exception) {
+                Log.w(TAG, "encoder failed for $selected", e)
+                runCatching { surface?.release() }
+                runCatching { codec.release() }
+                if (selected == base) return null
+                // 部分机型报告的能力与实际配置不符，在创建 VirtualDisplay 前回退。
+                tryHd = false
+            }
+        }
+    }
 
     private val lock = Any()
     @Volatile private var running = false
@@ -58,19 +113,12 @@ object MirrorProjection {
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
     @Volatile private var handler: Handler? = null
-    private var outW = 0
-    private var outH = 0
-    private var sentStart = false
-    private var sentConfig = false
-    @Volatile private var configBytes: ByteArray? = null
     private var appCtx: Context? = null
 
     // 发送线程 + 有界队列（只在编码器回调线程 cbHandler 里入队，stopLocked 里清空/停止）
-    private var sendQueue: ArrayBlockingQueue<OutFrame>? = null
+    private var sendQueue: ArrayBlockingQueue<ByteArray>? = null
     @Volatile private var sendRunning = false
     private var senderThread: Thread? = null
-    // 队列溢出后进入「丢到下一个关键帧」状态：只在 cbHandler 线程读写
-    private var dropping = false
 
     val isRunning: Boolean get() = running
 
@@ -88,48 +136,25 @@ object MirrorProjection {
             val dm = ctx.resources.displayMetrics
             val sw = dm.widthPixels
             val sh = dm.heightPixels
-            val longSide = maxOf(sw, sh)
-            val scale = if (longSide > MAX_LONG_SIDE) MAX_LONG_SIDE.toFloat() / longSide else 1f
-            // 宽高按 16 对齐：硬件编码器宏块是 16x16，不对齐时补的零像素(YUV 0,0,0)解码后会变成绿边
-            val rawW = (sw * scale).toInt().coerceAtLeast(16)
-            val rawH = (sh * scale).toInt().coerceAtLeast(16)
-            val w = ((rawW + 15) / 16) * 16
-            val h = ((rawH + 15) / 16) * 16
-
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
-                setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-                // 不再设 KEY_MAX_FPS_TO_ENCODER：在 HyperOS 上它的限帧实现会把 60Hz 内容砍成 ~30-45fps
-                // （日志里连纯动画窗口都只有 30~47fps），画面反而更卡；现在让编码器跟着虚拟屏出帧
-                // （scrcpy 默认也不设这个上限），帧率由码率 6Mbps 与发送队列兜底。
-                // 实时优先级；desired encoder latency=0 帧（设备支持时输出不攒帧）
-                runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
-                runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
-                // 周期关键帧 8 秒（scrcpy 默认 10s）：I 帧体积大、编码重，切页/滚动时撞上周期 I 帧容易
-                // 排队卡顿；异常丢帧时 PC 会立刻请求关键帧（几十毫秒），不依赖这个周期兜底
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 8)
-                setInteger(
-                    MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-                )
-            }
-            val enc = runCatching {
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }.getOrNull()
-            if (enc == null) {
-                Log.w(TAG, "createEncoderByType failed")
-                runCatching { mp.stop() }
-                return
-            }
 
             val ht = HandlerThread("clipbridge-mirror").apply { start() }
             val cbHandler = Handler(ht.looper)
-            val queue = ArrayBlockingQueue<OutFrame>(SEND_QUEUE_FRAMES)
-            val cb = object : MediaCodec.Callback() {
+            val queue = ArrayBlockingQueue<ByteArray>(SEND_QUEUE_FRAMES)
+            var peakQueue = 0
+            class EncoderCallback(val selected: Profile) : MediaCodec.Callback() {
+                private var sentStart = false
+                private var configBytes: ByteArray? = null
+                private var dropping = false
+
+                // 厂商编码器可能忽略一次 IDR 请求，等待期间限频重试。
+                private var nextRetryMs = 0L
+                private fun requestRecovery(codec: MediaCodec) {
+                    nextRetryMs = SystemClock.uptimeMillis() + 300
+                    cbHandler.post {
+                        if (running && encoder === codec && dropping) requestSyncFrame(codec)
+                    }
+                }
+
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
                     // Surface 输入模式不需要手动填输入缓冲
                 }
@@ -163,43 +188,37 @@ object MirrorProjection {
                     } finally {
                         runCatching { codec.releaseOutputBuffer(index, false) }
                     }
-                    if (!running) return
                     if (data.isEmpty()) return
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                         configBytes = data
                         return
                     }
+                    if (!running || encoder !== codec) return
+                    val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    statEnc++
+                    if (key) statKf++
                     if (!sentStart) {
-                        if (!Native.nativeSendMirrorStart(w, h, true)) {
+                        if (!key) return
+                        if (!Native.nativeSendMirrorStart(selected.width, selected.height, true)) {
                             Log.w(TAG, "mirror start failed")
                             postStop(ctx)
                             return
                         }
                         sentStart = true
                     }
-                    var out = data
-                    val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                    if (!sentConfig) {
-                        val csd = configBytes
-                        if (csd != null && csd.isNotEmpty()) {
-                            if (!key) return // 等第一个带 SPS/PPS 的关键帧
-                            out = csd + data
-                            sentConfig = true
-                        }
-                    }
+                    val csd = configBytes
+                    val out = if (key && csd != null) csd + data else data
                     // 发送队列积压（网络抖动/带宽不够）：丢掉排队旧帧，之后的 P 帧也先不送，
                     // 立刻向编码器要一个关键帧，让电脑端从关键帧重新对齐，延迟不会越积越长。
                     if (dropping) {
                         if (!key) {
                             statDropFrames++
+                            if (SystemClock.uptimeMillis() >= nextRetryMs) requestRecovery(codec)
                             return
                         }
                         dropping = false
                         statDropState = false
-                        queue.clear()
                     }
-                    statEnc++
-                    if (key) statKf++
                     // 延迟埋点（都在 cbHandler 线程）：采集→编码输出耗时、无障碍注入→画面被采集耗时
                     val nowUs = SystemClock.uptimeMillis() * 1000L
                     val pts = info.presentationTimeUs
@@ -219,11 +238,11 @@ object MirrorProjection {
                             if (d > i2cMax) i2cMax = d
                         }
                     }
-                    if (!queue.offer(OutFrame(out, key))) {
-                        queue.clear()
+                    if (!queue.offer(out)) {
+                        while (queue.poll() != null) statDropFrames++
                         if (key) {
                             // 关键帧本身不能丢：没有它后面的 P 帧都解不了
-                            queue.offer(OutFrame(out, true))
+                            queue.offer(out)
                             dropping = false
                             statDropState = false
                         } else {
@@ -231,36 +250,34 @@ object MirrorProjection {
                             statDropState = true
                             statDropFrames++
                             // 在编解码回调线程里不直接调 setParameters，post 回本线程队列下一轮再调，避免和回调重入
-                            cbHandler.post { if (running) requestSyncFrame(codec) }
+                            requestRecovery(codec)
                         }
                     }
+                    peakQueue = maxOf(peakQueue, queue.size)
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    if (!running || encoder !== codec) return
                     Log.w(TAG, "encoder error: ${e.message}")
                     postStop(ctx)
                 }
             }
 
-            val surface = runCatching {
-                enc.setCallback(cb, cbHandler)
-                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val s = enc.createInputSurface()
-                enc.start()
-                s
-            }.getOrNull()
-            if (surface == null) {
+            val input = openEncoder(sw, sh, cbHandler, ::EncoderCallback)
+            if (input == null) {
                 Log.w(TAG, "encoder configure failed")
-                runCatching { enc.release() }
                 runCatching { mp.stop() }
                 ht.quitSafely()
                 return
             }
+            val codec = input.codec
+            val surface = input.surface
+            val (w, h, initialBitrate) = input.profile
 
             val mpCb = object : MediaProjection.Callback() {
                 override fun onStop() {
                     // 系统回收录屏权限 / 用户在状态栏点停止
-                    stop(ctx)
+                    if (handler === cbHandler) stop(ctx)
                 }
             }
             runCatching { mp.registerCallback(mpCb, cbHandler) }
@@ -268,16 +285,12 @@ object MirrorProjection {
             // 先置 running 再建 VirtualDisplay：首帧回调可能来得很快，别让最早的关键帧被 !running 丢掉
             projection = mp
             callback = mpCb
-            encoder = enc
+            encoder = codec
             inputSurface = surface
             thread = ht
             handler = cbHandler
-            outW = w
-            outH = h
-            sentStart = false
-            sentConfig = false
-            configBytes = null
-            dropping = false
+            encLatSum = 0; encLatN = 0; encLatMax = 0
+            i2cSum = 0; i2cN = 0; i2cMax = 0
             statEnc = 0; statSent = 0; statDropFrames = 0; statKf = 0; statKeyReq = 0; statDropState = false
             running = true
             BridgeState.mirrorRunning.value = true
@@ -304,10 +317,11 @@ object MirrorProjection {
             val appCtxForStop = appCtx
             val st = Thread({
                 try {
-                    while (sendRunning) {
+                    while (sendRunning && handler === cbHandler) {
                         val f = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                        if (!sendRunning || !running) break
-                        if (!Native.nativeSendMirrorFrame(f.data)) {
+                        if (!sendRunning || !running || handler !== cbHandler) break
+                        if (!Native.nativeSendMirrorFrame(f)) {
+                            if (handler !== cbHandler) break
                             Log.w(TAG, "mirror frame write failed, stop")
                             postStop(appCtxForStop)
                             break
@@ -324,19 +338,46 @@ object MirrorProjection {
             // 每 2s 把手机侧编码/发送/丢帧/无障碍注入计数发给电脑写进日志（诊断卡顿到底卡在哪一段）
             val statRun = object : Runnable {
                 var pEnc = 0L; var pSent = 0L; var pDrop = 0L; var pKf = 0L; var pReq = 0L
+                var bitrate = initialBitrate
+                var stableWindows = 0
+
+                // 队列接近满载时快速降码率。连续 3 个活跃窗口通畅后再逐步恢复。
+                fun adjustBitrate(dropped: Boolean, sent: Long) {
+                    val congested = dropped || peakQueue >= SEND_QUEUE_FRAMES * 3 / 4
+                    stableWindows = if (peakQueue <= 2 && !dropped && sent >= FRAME_RATE) {
+                        stableWindows + 1
+                    } else 0
+                    val next = when {
+                        congested -> (bitrate * 3 / 4).coerceAtLeast(4_000_000)
+                        stableWindows >= 3 -> (bitrate + 1_000_000).coerceAtMost(initialBitrate)
+                        else -> return
+                    }
+                    stableWindows = 0
+                    if (next == bitrate) return
+                    runCatching {
+                        codec.setParameters(Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, next)
+                        })
+                        bitrate = next
+                    }.onFailure { Log.w(TAG, "bitrate update failed", it) }
+                }
+
                 override fun run() {
                     if (!running || handler !== cbHandler) return
                     val enc = statEnc; val sent = statSent; val drop = statDropFrames
                     val kf = statKf; val req = statKeyReq
-                    val q = sendQueue?.size ?: -1
+                    val q = queue.size
+                    adjustBitrate(drop > pDrop, sent - pSent)
                     val encLat = if (encLatN > 0) "${encLatSum / encLatN / 1000}ms/${encLatMax / 1000}ms" else "-"
                     val i2c = if (i2cN > 0) "${i2cSum / i2cN / 1000}ms/${i2cMax / 1000}ms" else "-"
                     val json = "{\"enc\":${enc - pEnc},\"sent\":${sent - pSent},\"kf\":${kf - pKf}" +
                         ",\"drop\":${drop - pDrop},\"keyReq\":${req - pReq}" +
                         ",\"dropState\":$statDropState,\"q\":$q,\"total\":$sent" +
+                        ",\"qMax\":$peakQueue,\"bitrate\":$bitrate" +
                         ",\"enclat\":\"$encLat\",\"i2c\":\"$i2c\"," +
                         MirrorA11yService.statsJson() + "}"
                     pEnc = enc; pSent = sent; pDrop = drop; pKf = kf; pReq = req
+                    peakQueue = q
                     encLatSum = 0; encLatN = 0; encLatMax = 0
                     i2cSum = 0; i2cN = 0; i2cMax = 0
                     Thread({ runCatching { Native.nativeSendStats(json) } }, "clipbridge-mirror-stat").start()
@@ -344,7 +385,7 @@ object MirrorProjection {
                 }
             }
             cbHandler.postDelayed(statRun, 2000)
-            Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 hw")
+            Log.i(TAG, "mirror started ${sw}x${sh} → ${w}x${h} h264 bitrate=$initialBitrate")
         }
     }
 
@@ -362,7 +403,7 @@ object MirrorProjection {
         if (!running) return
         statKeyReq++
         h.post {
-            if (!running) return@post
+            if (!running || handler !== h) return@post
             val codec = encoder ?: return@post
             requestSyncFrame(codec)
         }
@@ -429,9 +470,5 @@ object MirrorProjection {
         thread?.let { runCatching { it.quitSafely() } }
         thread = null
         handler = null
-        sentStart = false
-        sentConfig = false
-        configBytes = null
-        dropping = false
     }
 }

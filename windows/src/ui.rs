@@ -303,7 +303,7 @@ pub struct App {
     mirror_down: Mutex<Option<MirrorDrag>>,
     /// 右键按下的位置与时刻：短按=返回键，按住 ≥450ms=长按（手机端 600ms 长按）
     mirror_rdown: Mutex<Option<(POINT, Instant)>>,
-    /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此重建）
+    /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此同步像素）
     mirror_ver: std::sync::atomic::AtomicU64,
     /// 是否让手机进入伪熄屏（黑幕）: 0 否 1 是
     mirror_blackout: AtomicIsize,
@@ -1573,8 +1573,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     InvalidateRect(hwnd, ptr::null(), 0);
                     return 0;
                 }
-                // 投屏页：直接 1:1 BitBlt 最新一帧到画面上，不重画整窗（省掉整窗文字/图形绘制和
-                // 每帧新建整窗兼容位图的开销，输入消息也能及时处理）。尺寸没对齐/没帧时退回整窗重绘。
+                // 投屏页只刷新画面区，避免每帧分配整窗位图及重绘文字。
                 if (*app).page() == 2 && (*app).mirror_state() == 2 && paint_mirror_frame(hwnd, &*app) {
                     return 0;
                 }
@@ -3163,31 +3162,28 @@ unsafe fn mirror_sync_dib(app: &App, w: i32, h: i32) -> RECT {
         (vid.right - vid.left).max(0) as u32,
         (vid.bottom - vid.top).max(0) as u32,
     );
-    let ver = app.mirror_ver.load(Ordering::Relaxed);
     let frame = app.mirror_frame.lock().unwrap();
     if let Some(f) = frame.as_ref() {
+        let ver = app.mirror_ver.load(Ordering::Relaxed);
         let mut cache = app.mirror_dib.lock().unwrap();
-        let stale = match cache.as_ref() {
-            Some((v, d)) => *v != ver || d.w != f.w as i32 || d.h != f.h as i32,
-            None => true,
-        };
-        if stale {
-            if let Some((_, old)) = cache.take() {
+        if let Some((v, dib)) = cache.as_mut() {
+            if dib.w == f.w as i32 && dib.h == f.h as i32 {
+                if *v != ver && clipimg::update_dib_bgra(dib, &f.pixels) {
+                    *v = ver;
+                }
+                return vid;
+            }
+        }
+        if let Some(dib) = clipimg::dib_from_bgra(f.w, f.h, &f.pixels) {
+            if let Some((_, old)) = cache.replace((ver, dib)) {
                 old.destroy();
-            }
-            if let Some(dib) = clipimg::dib_from_bgra(f.w, f.h, &f.pixels) {
-                *cache = Some((ver, dib));
-            }
-        } else if let Some((v, dib)) = cache.as_mut() {
-            if clipimg::update_dib_bgra(dib, &f.pixels) {
-                *v = ver;
             }
         }
     }
     vid
 }
 
-/// 投屏帧到达时只把画面区 1:1 贴到窗口上（不整窗重绘）。返回 false 表示需要走整窗重绘兜底。
+/// 投屏帧到达时只更新画面区，返回 false 表示需要走整窗重绘兜底。
 unsafe fn paint_mirror_frame(hwnd: HWND, app: &App) -> bool {
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
@@ -3201,20 +3197,25 @@ unsafe fn paint_mirror_frame(hwnd: HWND, app: &App) -> bool {
     let Some((_, dib)) = cache.as_ref() else {
         return false;
     };
-    if dib.w != vw || dib.h != vh {
-        return false;
-    }
     let hdc = GetDC(hwnd);
     if hdc.is_null() {
         return false;
     }
-    clipimg::blit_thumb_at(hdc, dib, vid.left, vid.top);
+    blit_mirror(hdc, dib, vid);
     ReleaseDC(hwnd, hdc);
     UI_BLITS.fetch_add(1, Ordering::Relaxed);
     true
 }
 
-/// 图片预览：大图铺满面板、等比贴合；底部「复制」「打开目录」「关闭」。
+/// 大窗口超过源分辨率时只拉伸画面区，避免每帧都重绘整窗。
+unsafe fn blit_mirror(hdc: HDC, dib: &clipimg::Thumb, vid: RECT) {
+    if dib.w == vid.right - vid.left && dib.h == vid.bottom - vid.top {
+        clipimg::blit_thumb_at(hdc, dib, vid.left, vid.top);
+    } else {
+        clipimg::draw_thumb(hdc, dib, vid);
+    }
+}
+
 /// 投屏页：空闲时给说明 + 「开始投屏」；等授权时提示去手机点通知；投屏中画画面并接收键鼠。
 unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
     let area = mirror_area(w, h);
@@ -3226,11 +3227,7 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
         let vid = mirror_sync_dib(app, w, h);
         let cache = app.mirror_dib.lock().unwrap();
         if let Some((_, dib)) = cache.as_ref() {
-            if dib.w == vid.right - vid.left && dib.h == vid.bottom - vid.top {
-                clipimg::blit_thumb_at(hdc, dib, vid.left, vid.top);
-            } else {
-                clipimg::draw_thumb(hdc, dib, vid);
-            }
+            blit_mirror(hdc, dib, vid);
         }
         drop(cache);
 

@@ -72,9 +72,9 @@ UI 方向稿见 [`design/design-demos/`](design/design-demos/)。
 
 实现要点：
 
-- 手机端：`MediaProjection` + `VirtualDisplay` → `MediaCodec` 硬件编码（576×1280、约 60fps 跟随虚拟屏出帧、8Mbps VBR、8s 周期关键帧 + 按需 IDR）；帧发送在独立线程 + 有界队列，网络抖动不卡编码回调，溢出时丢到下一个关键帧并主动要 IDR
+- 手机端通过 `MediaProjection`、`VirtualDisplay` 和 `MediaCodec` 编码 H.264，目标 60fps，实际跟随虚拟屏出帧。Android 10 及以上且硬件编码器有足够余量时优先使用长边 1600、12 Mbps，其余情况使用长边 1280、8 Mbps。发送队列拥堵时降低目标码率，最低 4 Mbps，连续 6 秒活跃且通畅后逐步恢复。关键帧携带 SPS/PPS，队列溢出时主动请求新关键帧。
 - 输入注入：无障碍 `dispatchGesture` + `continueStroke`（普通 App 无 ADB/root 权限）。按 RustDesk 的做法**每收到一个 move 立刻续一段，时长 = 距上一段的真实耗时**，由系统在段内按屏幕刷新率插值；输入处理在独立 `HandlerThread`，连续 move 只保留最新一条；滚轮用一根虚拟手指连续滑到目标位移，静止后再抬起
-- 电脑端：Media Foundation 解 H.264，NV12 **一步缩放到窗口尺寸并转 BGRA**（定点倒数表，约 3.6ms/帧）；帧到达只 1:1 BitBlt 画面区，不重画整窗；解码积压 >60 帧才丢到最近关键帧并向手机要 IDR
+- 电脑端用 Media Foundation 低延迟解码 H.264，按像素覆盖面积缩放亮度并转为 BGRA。同尺寸画面复用位图，只更新投屏区域。积压时按序解码、分组显示最新画面，超过 60 帧时跳到最近的关键帧或向手机请求新关键帧。
 - 诊断：`serve.log` 里电脑端每 3 秒一行 `[mirror] fps kf recv in blit qdrop inlat rtot`，手机端每 2 秒一行 `[mirror-phone] {"enc","sent","kf","drop","q","enclat","i2c","a11y","a11yq","pkg"}`
 
 ## 目录
@@ -191,7 +191,7 @@ Gradle 不读 Windows 系统代理，走代理时在 `android/gradle.properties`
 - 未做额外鉴权：能连上就信任（`EndpointId` 即身份，白名单待做）
 - 官方 relay 跨网带宽很低（北京↔手机实测 25–70 KB/s），打洞没成时大文件只能靠反复续传慢慢补齐（数据不会错，但慢）
 - 投屏操控依赖手机无障碍服务注入手势（普通 App 没有 ADB 权限，无法像 scrcpy 那样注入原始触摸事件），延迟比 scrcpy 略高；「手机黑屏」是悬浮黑幕的伪熄屏，不是真正断电熄屏（真熄屏需系统隐藏接口/root）
-- 投屏画质/帧率在 `MirrorProjection.kt` 顶部的 `MAX_LONG_SIDE / FRAME_RATE / BITRATE` 常量里，长屏手机或发热明显时可自行调低
+- 投屏分辨率由 `MirrorProjection.kt` 的 `openEncoder` 选择。可在 `serve.log` 中查看 `[mirror] start` 的实际宽高，以及 `[mirror-phone]` 的发送队列峰值 `qMax` 和当前目标码率 `bitrate`（bit/s）。
 
 ## 开发
 

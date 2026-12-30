@@ -10,7 +10,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt,
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW,
     SelectObject, SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_BITFIELDS,
     BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, SRCCOPY,
 };
@@ -444,11 +444,11 @@ unsafe impl Sync for Thumb {}
 
 impl Thumb {
     pub unsafe fn destroy(&self) {
-        if self.hbmp != 0 {
-            DeleteObject(self.hbmp as _);
-        }
         if self.dc != 0 {
             DeleteDC(self.dc as HDC);
+        }
+        if self.hbmp != 0 {
+            DeleteObject(self.hbmp as _);
         }
     }
 }
@@ -577,6 +577,8 @@ pub unsafe fn update_dib_bgra(thumb: &Thumb, src: &[u8]) -> bool {
     if thumb.bits.is_null() || src.len() < n {
         return false;
     }
+    // 上次 BitBlt 可能还在当前线程的 GDI 批次中，直接写 DIB 前先完成读取。
+    GdiFlush();
     std::ptr::copy_nonoverlapping(src.as_ptr(), thumb.bits, n);
     true
 }

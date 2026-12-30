@@ -3,17 +3,16 @@
 //! 输入：Android MediaCodec 硬件编码器输出的 Annex-B 码流（首帧带 SPS/PPS）。
 //! 输出：NV12 帧在解码线程里**一步**完成「按 UI 显示尺寸缩放 + YUV→BGRA」写入复用缓冲，
 //! 不再先转一整张全尺寸 RGBA 再在别处做一遍带除法的整数缩放（每帧省掉两次大分配和一次全图像素遍历）。
-//! 底层是 CPU 颜色转换（CPU 20fps 720x1600 → 显示尺寸占用很小，瓶颈不在 MF 解码本身）。
 
 use anyhow::{Context, Result};
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, IMFMediaBuffer, IMFMediaType, IMFTransform, MFCreateMemoryBuffer,
+    CMSH264DecoderMFT, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMemoryBuffer,
     MFCreateMediaType, MFCreateSample, MFShutdown, MFStartup, MFSTARTUP_FULL,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFMediaType_Video,
     MFVideoFormat_H264, MFVideoFormat_NV12, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION,
+    MF_LOW_LATENCY, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
@@ -117,6 +116,9 @@ impl Decoder {
             let transform: IMFTransform =
                 CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
                     .context("create CMSH264DecoderMFT")?;
+            if let Ok(attrs) = transform.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
             Ok(Self {
                 transform,
                 out_type: MFCreateMediaType()?,
@@ -195,17 +197,30 @@ impl Decoder {
         Ok(())
     }
 
-    /// 喂入一帧 Annex-B H.264 数据，解出的画面直接缩放到 `target_w × target_h` 并转成 BGRA，
-    /// 通过回调交给上层（回调参数：源宽、源高、输出宽、输出高、BGRA 像素切片）。
-    /// 返回解出的帧数（一般 0 或 1）。
+    /// 按序解码以保持参考帧完整，积压时只转换最后一个实际解出的画面。
     pub fn decode_scaled<F: FnMut(u32, u32, u32, u32, &[u8])>(
         &mut self,
-        data: &[u8],
+        batch: &[Vec<u8>],
         target_w: u32,
         target_h: u32,
         mut on_frame: F,
     ) -> usize {
-        let mut count = 0usize;
+        let mut latest = None;
+        let mut count = 0;
+        for data in batch {
+            count += self.decode(data, &mut latest);
+        }
+        if let Some(sample) = latest {
+            let dims = unsafe { self.sample_to_scaled(&sample, target_w, target_h) };
+            if let Some((sw, sh, dw, dh)) = dims {
+                on_frame(sw, sh, dw, dh, &self.scratch);
+            }
+        }
+        count
+    }
+
+    fn decode(&mut self, data: &[u8], latest: &mut Option<IMFSample>) -> usize {
+        let mut count = 0;
         if data.is_empty() {
             return 0;
         }
@@ -243,7 +258,6 @@ impl Decoder {
             loop {
                 let provide = (self.out_flags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
                 let mut out_buf = MFT_OUTPUT_DATA_BUFFER::default();
-                let mut held: Option<windows::Win32::Media::MediaFoundation::IMFSample> = None;
                 if !provide {
                     let os = match MFCreateSample() {
                         Ok(s) => s,
@@ -257,19 +271,20 @@ impl Decoder {
                         Err(_) => break,
                     };
                     let _ = os.AddBuffer(&ob);
-                    out_buf.pSample = std::mem::ManuallyDrop::new(Some(os.clone()));
-                    held = Some(os);
+                    out_buf.pSample = std::mem::ManuallyDrop::new(Some(os));
                 }
                 let mut status = 0u32;
                 let mut arr = [out_buf];
                 let res = self.transform.ProcessOutput(0, &mut arr, &mut status);
-                let got = std::mem::ManuallyDrop::into_inner(std::ptr::read(&arr[0].pSample));
+                let got = std::mem::ManuallyDrop::take(&mut arr[0].pSample);
+                std::mem::ManuallyDrop::drop(&mut arr[0].pEvents);
                 if let Err(e) = res {
                     let code = e.code();
                     if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
                         break;
                     }
                     if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                        *latest = None;
                         if let Err(ce) = self.select_output_type() {
                             eprintln!("[mirror] h264 stream change failed: {ce:#}");
                             break;
@@ -279,12 +294,9 @@ impl Decoder {
                     eprintln!("[mirror] h264 decode error: {:#x}", code.0);
                     break;
                 }
-                let _ = held;
                 if let Some(s) = got {
-                    if let Some((sw, sh, dw, dh)) = self.sample_to_scaled(&s, target_w, target_h) {
-                        on_frame(sw, sh, dw, dh, &self.scratch);
-                        count += 1;
-                    }
+                    *latest = Some(s);
+                    count += 1;
                 } else {
                     break;
                 }
@@ -296,7 +308,7 @@ impl Decoder {
     /// 把锁住的 NV12 输出一步缩放+转成 BGRA 写进 `scratch`。
     unsafe fn sample_to_scaled(
         &mut self,
-        sample: &windows::Win32::Media::MediaFoundation::IMFSample,
+        sample: &IMFSample,
         target_w: u32,
         target_h: u32,
     ) -> Option<(u32, u32, u32, u32)> {
@@ -337,11 +349,31 @@ impl Decoder {
     }
 }
 
-/// NV12 → 指定尺寸 BGRA（DIB 原生字节序，alpha=255）。
-///
-/// 缩放用区域平均（缩小）或最近邻（放大），并和 BT.601 limited-range YUV→RGB 合并在同一趟里：
-/// 只遍历输出尺寸的像素，每个目标像素直接把源区域里的 Y 取平均，色度取源区域中心的一个采样。
-/// 输出尺寸不大于源尺寸（PC 窗口里投屏区域通常比 720x1600 小）。
+/// 用整数表示一个目标像素在源图上覆盖的区间。首尾按实际覆盖长度计权，
+/// 中间完整像素的权重为 dst，整个区间的权重和为 src。
+struct Span {
+    first: usize,
+    last: usize,
+    left: u32,
+    right: u32,
+    uv: usize,
+}
+
+fn span(i: usize, src: usize, dst: usize) -> Span {
+    let start = i * src;
+    let end = start + src;
+    let first = start / dst;
+    let last = (end - 1) / dst;
+    Span {
+        first,
+        last,
+        left: ((first + 1) * dst - start) as u32,
+        right: (end - last * dst) as u32,
+        uv: (start + end) / (4 * dst),
+    }
+}
+
+/// 对 Y 分量做面积加权缩小，UV 取覆盖区域中心。按行合并缩放与 BT.601 转色。
 fn nv12_to_bgra_scaled(
     data: &[u8],
     stride: usize,
@@ -353,122 +385,93 @@ fn nv12_to_bgra_scaled(
     target_h: u32,
     out: &mut Vec<u8>,
 ) -> Option<(u32, u32, u32, u32)> {
-    if src_w == 0 || src_h == 0 || full_h == 0 {
+    if !(1..=4096).contains(&src_w) || !(1..=4096).contains(&src_h)
+        || src_h > full_h || stride < src_w.next_multiple_of(2)
+    {
         return None;
     }
     let uv_off = stride.checked_mul(full_h)?;
-    let uv_h = (full_h / 2).max(1);
-    if data.len() < uv_off + stride * uv_h {
+    let uv_h = full_h.div_ceil(2);
+    if data.len() < uv_off.checked_add(stride.checked_mul(uv_h)?)? {
         return None;
     }
-    // 目标尺寸：UI 还没画过（0）或离谱值就按源尺寸 1:1；不放大超过源尺寸
-    let (dw, dh) = if target_w >= 16 && target_h >= 16 && target_w <= 2048 && target_h <= 4096 {
-        ((target_w as usize).min(src_w).max(1), (target_h as usize).min(src_h).max(1))
+    let (dw, dh) = if (16..=4096).contains(&target_w) && (16..=4096).contains(&target_h) {
+        ((target_w as usize).min(src_w), (target_h as usize).min(src_h))
     } else {
         (src_w, src_h)
     };
-    let n = dw * dh * 4;
-    if out.len() != n {
-        out.resize(n, 0);
+    out.resize(dw * dh * 4, 0);
+    let row = |y: usize| {
+        let offset = if flipped { full_h - 1 - y } else { y } * stride;
+        &data[offset..offset + src_w]
+    };
+    let exact = (src_w, src_h) == (dw, dh);
+    let half = (src_w, src_h) == (2 * dw, 2 * dh);
+    let mut columns = Vec::new();
+    let mut vertical = Vec::new();
+    if !exact && !half {
+        columns.extend((0..dw).map(|x| span(x, src_w, dw)));
+        vertical.resize(src_w, 0u32);
     }
-
-    // 每个输出列对应的源列区间 [x0, x1)
-    let mut xs: Vec<(u32, u32)> = Vec::with_capacity(dw);
-    for x in 0..dw {
-        let x0 = x * src_w / dw;
-        let mut x1 = ((x + 1) * src_w + dw - 1) / dw;
-        if x1 <= x0 {
-            x1 = x0 + 1;
-        }
-        xs.push((x0 as u32, x1.min(src_w) as u32));
-    }
-
-    let src_ptr = data.as_ptr();
-    let out_ptr = out.as_mut_ptr();
-    let src_w32 = src_w as u32;
-    // 预先算好每个输出列覆盖的源列 span，内层循环不再做整数除法
-    for y in 0..dh {
-        let y0 = y * src_h / dh;
-        let mut y1 = ((y + 1) * src_h + dh - 1) / dh;
-        if y1 <= y0 {
-            y1 = y0 + 1;
-        }
-        let y1 = y1.min(src_h);
-        let row_count = (y1 - y0) as u32;
-        let yc = ((y0 + y1) / 2).min(src_h - 1);
-        let uv_row_idx = (yc / 2).min(uv_h - 1);
-        let uv_row = if flipped { (uv_h - 1).saturating_sub(uv_row_idx) } else { uv_row_idx };
-        let uv_ptr = unsafe { src_ptr.add(uv_off + uv_row * stride) };
-        let dst_row = unsafe { out_ptr.add(y * dw * 4) };
-        unsafe {
-            for x in 0..dw {
-                let (x0, x1) = *xs.get_unchecked(x);
-                let mut sum = 0u32;
-                if row_count == 1 {
-                    let ry = if flipped { src_h - 1 - y0 } else { y0 };
-                    let row_ptr = src_ptr.add(ry * stride);
-                    for sx in x0..x1 {
-                        sum += *row_ptr.add(sx as usize) as u32;
-                    }
-                } else {
-                    for sy in y0..y1 {
-                        let ry = if flipped { src_h - 1 - sy } else { sy };
-                        let row_ptr = src_ptr.add(ry * stride);
-                        for sx in x0..x1 {
-                            sum += *row_ptr.add(sx as usize) as u32;
-                        }
+    // 亮度加权和最多 255 * 4096²，可用 u32 累加，再用定点倒数归一化。
+    let norm = (1u64 << 40).div_ceil((src_w * src_h) as u64);
+    for (y, dst) in out.chunks_exact_mut(dw * 4).enumerate() {
+        let rows = span(y, src_h, dh);
+        let uv_y = if flipped { uv_h - 1 - rows.uv } else { rows.uv };
+        let uv_start = uv_off + uv_y * stride;
+        let uv = &data[uv_start..uv_start + stride];
+        let top = row(rows.first);
+        if exact {
+            for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+                write_bgra(pixel, top[x] as i32, uv, x & !1);
+            }
+        } else if half {
+            let bottom = row(rows.last);
+            for (x, pixel) in dst.chunks_exact_mut(4).enumerate() {
+                let i = x * 2;
+                let sum = top[i] as i32 + top[i + 1] as i32
+                    + bottom[i] as i32 + bottom[i + 1] as i32;
+                write_bgra(pixel, (sum + 2) >> 2, uv, i);
+            }
+        } else {
+            // 先纵向加权一行，横向相邻的像素可复用同一列的结果。
+            for (sum, &luma) in vertical.iter_mut().zip(top) {
+                *sum = luma as u32 * rows.left;
+            }
+            for sy in rows.first + 1..=rows.last {
+                let weight = if sy == rows.last { rows.right } else { dh as u32 };
+                for (sum, &luma) in vertical.iter_mut().zip(row(sy)) {
+                    *sum += luma as u32 * weight;
+                }
+            }
+            for (pixel, col) in dst.chunks_exact_mut(4).zip(&columns) {
+                let mut sum = vertical[col.first] * col.left;
+                if col.first != col.last {
+                    sum += vertical[col.last] * col.right;
+                    for &v in &vertical[col.first + 1..col.last] {
+                        sum += v * dw as u32;
                     }
                 }
-                let cnt = row_count * (x1 - x0);
-                let yv = if cnt == 1 {
-                    sum as i32
-                } else {
-                    ((sum * inv_count(cnt) + 32768) >> 16) as i32
-                };
-                let cx = ((((x0 + x1) / 2).min(src_w32 - 1)) / 2) as usize * 2;
-                write_bgra(dst_row, x, yv, uv_ptr, cx);
+                let luma = ((sum as u64 * norm + (1 << 39)) >> 40) as i32;
+                write_bgra(pixel, luma, uv, col.uv * 2);
             }
         }
     }
     Some((src_w as u32, src_h as u32, dw as u32, dh as u32))
 }
 
-/// 1/cnt 的 16.16 定点倒数表（cnt 为单像素覆盖的源像素数，缩小倍数不大时 ≤ 256）。
-/// 原来内层每个输出像素都做一次 `65536 / cnt` 整数除法（~20+ cycles），这是转色耗时的主要来源之一。
-const fn make_recip() -> [u32; 257] {
-    let mut t = [0u32; 257];
-    let mut i = 1usize;
-    while i <= 256 {
-        t[i] = (65536u32 + (i as u32) / 2) / (i as u32);
-        i += 1;
-    }
-    t
-}
-static RECIP: [u32; 257] = make_recip();
-
 #[inline(always)]
-fn inv_count(cnt: u32) -> u32 {
-    if (cnt as usize) < RECIP.len() {
-        RECIP[cnt as usize]
-    } else {
-        65536 / cnt
-    }
-}
-
-#[inline(always)]
-unsafe fn write_bgra(dst_row: *mut u8, x: usize, yv: i32, uv_ptr: *const u8, uv_x: usize) {
-    let u = *uv_ptr.add(uv_x) as i32 - 128;
-    let v = *uv_ptr.add(uv_x + 1) as i32 - 128;
-    let c = (yv - 16).max(0);
-    let y298 = 298 * c;
+fn write_bgra(pixel: &mut [u8], yv: i32, uv: &[u8], uv_x: usize) {
+    let u = uv[uv_x] as i32 - 128;
+    let v = uv[uv_x + 1] as i32 - 128;
+    let y298 = 298 * (yv - 16).max(0);
     let r = (y298 + 409 * v + 128) >> 8;
     let g = (y298 - 100 * u - 208 * v + 128) >> 8;
     let b = (y298 + 516 * u + 128) >> 8;
-    let dp = dst_row.add(x * 4);
-    *dp = b.clamp(0, 255) as u8;
-    *dp.add(1) = g.clamp(0, 255) as u8;
-    *dp.add(2) = r.clamp(0, 255) as u8;
-    *dp.add(3) = 255;
+    pixel[0] = b.clamp(0, 255) as u8;
+    pixel[1] = g.clamp(0, 255) as u8;
+    pixel[2] = r.clamp(0, 255) as u8;
+    pixel[3] = 255;
 }
 
 impl Drop for Decoder {
@@ -509,6 +512,30 @@ mod tests {
         for px in out.chunks_exact(4) {
             assert_eq!(&px[..3], &[0, 0, 0]);
         }
+    }
+
+    #[test]
+    fn fractional_scale_preserves_thin_strokes() {
+        // 20 → 16 时，首个输出像素覆盖 1 个白像素和 1/4 个黑像素。
+        let mut frame = make_nv12(20, 20, 16, 128, 128);
+        for row in frame[..400].chunks_exact_mut(20) {
+            row[0] = 235;
+        }
+        let mut out = Vec::new();
+        nv12_to_bgra_scaled(&frame, 20, false, 20, 20, 20, 16, 16, &mut out).unwrap();
+        for row in out.chunks_exact(16 * 4) {
+            assert_eq!(&row[..8], &[204, 204, 204, 255, 0, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn half_scale_respects_stride_crop_and_flipped_rows() {
+        let mut frame = make_nv12(48, 48, 16, 128, 128);
+        frame[47 * 48..47 * 48 + 32].fill(235);
+        let mut out = Vec::new();
+        nv12_to_bgra_scaled(&frame, 48, true, 32, 32, 48, 16, 16, &mut out).unwrap();
+        assert_eq!(&out[..4], &[128, 128, 128, 255]);
+        assert_eq!(&out[64..68], &[0, 0, 0, 255]);
     }
 
     #[test]
