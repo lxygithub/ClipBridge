@@ -206,7 +206,8 @@ object MirrorProjection {
                             if (d > encLatMax) encLatMax = d
                         }
                     }
-                    val injAt = MirrorA11yService.lastInjectAtUs
+                    // 取走并清零：每帧只看「最新一次注入 → 本帧编码输出」的真实延迟（不被静止期拉偏）
+                    val injAt = MirrorA11yService.lastInjectAtUs.getAndSet(0L)
                     if (injAt > 0 && nowUs >= injAt) {
                         val d = nowUs - injAt
                         if (d < 1_500_000L) {

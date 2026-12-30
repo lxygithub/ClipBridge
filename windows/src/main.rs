@@ -301,14 +301,23 @@ type Completions = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<transf
 /// RTT，打字/快速点按还会并发开一堆短流，操作延迟明显发粘。改成一台手机复用一条流。
 #[derive(Default)]
 struct InputHub {
+    /// 键 = `peer_id#conn_stable_id`。必须带连接号：手机重连后旧连接上的流已经死了，
+    /// 只按 peer_id 存的话 ensure() 会以为流还在、第一次点击要等 800ms 超时才发现并重建。
     streams: AsyncMutex<HashMap<String, iroh::endpoint::SendStream>>,
+}
+
+fn hub_key(conn: &Connection) -> String {
+    format!("{}#{}", conn.remote_id(), conn.stable_id())
 }
 
 impl InputHub {
     /// 连接进来后先把控制流开好（后台做）：第一条键鼠事件不用再等 open_bi 建流。
     async fn ensure(&self, conn: &Connection) {
-        let key = conn.remote_id().to_string();
+        let key = hub_key(conn);
+        let prefix = format!("{}#", conn.remote_id());
         let mut guard = self.streams.lock().await;
+        // 同一台手机旧连接残留的流直接丢掉（已随连接失效）
+        guard.retain(|k, _| !k.starts_with(&prefix) || *k == key);
         if guard.contains_key(&key) {
             return;
         }
@@ -320,7 +329,7 @@ impl InputHub {
 
 /// 往某台手机的常驻控制流写一帧（没流就开一条；写失败/超时就丢掉旧流，下次重建）。
 async fn write_control(hub: &InputHub, conn: &Connection, ty: u8, payload: &[u8]) -> bool {
-    let key = conn.remote_id().to_string();
+    let key = hub_key(conn);
     for attempt in 0..2 {
         {
             let mut guard = hub.streams.lock().await;

@@ -1490,7 +1490,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             } else if wp == TIMER_MIRROR_DRAG {
-                // 拖动节拍（20ms ≈ 50Hz）：采样当前光标位置，位置变了或每 120ms 保活发一条 move。
+                // 拖动节拍（SetTimer 8ms，Windows 默认定时器粒度 ~15.6ms ≈ 60Hz）：采样当前光标位置，位置变了或每 120ms 保活发一条 move。
                 // 不跟鼠标回报率同步发（高 DPI 鼠标回报率可达 500Hz，会把手机无障碍手势通道刷爆）。
                 let active = (*app).mirror_down.lock().unwrap().is_some();
                 if (*app).page() == 2 && (*app).mirror_state() == 2 && active {
@@ -1598,7 +1598,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             if is_hist && (*app).page() == 2 {
-                // 投屏页不需要列表 hover；拖动位置由 25ms 定时器统一采样发送（限速 ~40Hz），这里什么都不做
+                // 投屏页不需要列表 hover；拖动位置由 TIMER_MIRROR_DRAG 定时采样发送（~60Hz），这里什么都不做
                 return 0;
             }
             if is_hist
@@ -1674,7 +1674,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 之后的 move 持续续手势、松开再发 up——不再等松开才补一个 tap/drag。
                     *(*app).mirror_down.lock().unwrap() = Some(MirrorDrag { sent: pt, at: Instant::now() });
                     SetCapture(hwnd);
-                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 20, None);
+                    SetTimer(hwnd, TIMER_MIRROR_DRAG, 8, None);
                     (*app).send_input(&mirror_json_xy("down", &vid, pt));
                 }
             }
