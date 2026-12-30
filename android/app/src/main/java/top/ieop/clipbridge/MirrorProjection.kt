@@ -101,10 +101,9 @@ object MirrorProjection {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-                // 关键：让 Surface 输入模式真正按 30fps 喂帧——KEY_MAX_FPS_TO_ENCODER 的值必须是 float，
-                // 之前用 setInteger 写进去不会生效，屏幕一动编码器就按屏刷（实测冲到 60~90fps）出帧，
-                // 手机发热、发送队列被冲爆、电脑端解码也跟着吃紧。setFloat 后超过 30fps 的帧在源头丢掉。
-                runCatching { setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, FRAME_RATE.toFloat()) }
+                // 不再设 KEY_MAX_FPS_TO_ENCODER：在 HyperOS 上它的限帧实现会把 60Hz 内容砍成 ~30-45fps
+                // （日志里连纯动画窗口都只有 30~47fps），画面反而更卡；现在让编码器跟着虚拟屏出帧
+                // （scrcpy 默认也不设这个上限），帧率由码率 6Mbps 与发送队列兜底。
                 // 实时优先级；desired encoder latency=0 帧（设备支持时输出不攒帧）
                 runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }

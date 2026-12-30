@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -66,7 +67,40 @@ class MirrorA11yService : AccessibilityService() {
          */
         val lastInjectAtUs = java.util.concurrent.atomic.AtomicLong(0L)
         @Volatile private var instance: MirrorA11yService? = null
-        private val main = Handler(Looper.getMainLooper())
+
+        /**
+         * 输入专用线程（和 RustDesk 一样不占主线程）：主线程要跑界面/无障碍事件回调，
+         * 偶尔被占住几十毫秒（日志里 a11yq 曾到 56ms），输入排队后成批涌入，触摸就会一跳一跳。
+         * 所有键鼠事件/手势回调/滚轮节拍统一在这条线程上串行执行。
+         */
+        private val inputHandler: Handler by lazy {
+            val t = android.os.HandlerThread("clipbridge-input")
+            t.start()
+            Handler(t.looper)
+        }
+
+        private class PendingInput(val at: Long, val json: String)
+        private val inputLock = Any()
+        private val inputQueue = ArrayDeque<PendingInput>()
+        private var inputDrainScheduled = false
+        private val drainInputs = Runnable {
+            while (true) {
+                val next: PendingInput
+                synchronized(inputLock) {
+                    if (inputQueue.isEmpty()) {
+                        inputDrainScheduled = false
+                        return@Runnable
+                    }
+                    next = inputQueue.removeFirst()
+                }
+                val svc = instance ?: continue
+                val q = android.os.SystemClock.uptimeMillis() - next.at
+                svc.stQSum += q
+                svc.stQN++
+                if (q > svc.stQMax) svc.stQMax = q
+                runCatching { svc.inject(next.json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") }
+            }
+        }
 
         fun isEnabled(ctx: Context): Boolean {
             val expected = "${ctx.packageName}/${MirrorA11yService::class.java.name}"
@@ -80,17 +114,25 @@ class MirrorA11yService : AccessibilityService() {
         private fun SettingsSecureGet(ctx: Context, key: String): String =
             android.provider.Settings.Secure.getString(ctx.contentResolver, key) ?: ""
 
-        /** 电脑发来一条键鼠事件（JSON），转到主线程注入。 */
+        /**
+         * 电脑发来一条键鼠事件（JSON）：交给输入专用线程处理，不经过主线程。
+         * 队列里连续排队的 move 只保留最新一条（位置以最新为准，时间戳沿用最早那条便于观察排队延迟）。
+         */
         fun handleInput(json: String) {
-            val svc = instance ?: return
-            val t0 = android.os.SystemClock.uptimeMillis()
-            main.post {
-                val q = android.os.SystemClock.uptimeMillis() - t0
-                svc.stQSum += q
-                svc.stQN++
-                if (q > svc.stQMax) svc.stQMax = q
-                runCatching { svc.inject(json) }.onFailure { Log.w(TAG, "inject failed: ${it.message}") }
+            if (instance == null) return
+            val now = android.os.SystemClock.uptimeMillis()
+            val isMove = json.startsWith("{\"op\":\"move\"")
+            synchronized(inputLock) {
+                val last = if (inputQueue.isEmpty()) null else inputQueue[inputQueue.size - 1]
+                if (isMove && last != null && last.json.startsWith("{\"op\":\"move\"")) {
+                    inputQueue[inputQueue.size - 1] = PendingInput(last.at, json)
+                } else {
+                    inputQueue.addLast(PendingInput(now, json))
+                }
+                if (inputDrainScheduled) return
+                inputDrainScheduled = true
             }
+            inputHandler.post(drainInputs)
         }
 
         /** 投屏统计上报里拼进去的无障碍注入计数（判断连续手势在这台机器上是否派发成功）。 */
@@ -219,7 +261,7 @@ class MirrorA11yService : AccessibilityService() {
                 return
             }
             val ok = runCatching {
-                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
+                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, inputHandler)
             }.getOrDefault(false)
             if (!ok) return
             wheelStroke = stroke
@@ -241,10 +283,10 @@ class MirrorA11yService : AccessibilityService() {
         if (!wheelActive) return
         if (wheelTickPending) {
             if (delay > 0L) return
-            main.removeCallbacks(wheelTick)
+            inputHandler.removeCallbacks(wheelTick)
         }
         wheelTickPending = true
-        main.postDelayed(wheelTick, delay)
+        inputHandler.postDelayed(wheelTick, delay)
     }
 
     private val wheelTick = object : Runnable {
@@ -295,7 +337,7 @@ class MirrorA11yService : AccessibilityService() {
             return false
         }
         val ok = runCatching {
-            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, main)
+            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, inputHandler)
         }.getOrDefault(false)
         if (!ok) {
             wheelCancel()
@@ -312,7 +354,7 @@ class MirrorA11yService : AccessibilityService() {
         val cur = wheelStroke
         wheelActive = false
         wheelStroke = null
-        main.removeCallbacks(wheelTick)
+        inputHandler.removeCallbacks(wheelTick)
         wheelTickPending = false
         if (cur == null) return
         // 零长度续段：手指原地抬起（已静止 ≥130ms，VelocityTracker 最近窗口无位移 → 不触发 fling）
@@ -324,7 +366,7 @@ class MirrorA11yService : AccessibilityService() {
         }
         if (up != null) {
             runCatching {
-                dispatchGesture(GestureDescription.Builder().addStroke(up).build(), null, main)
+                dispatchGesture(GestureDescription.Builder().addStroke(up).build(), null, inputHandler)
             }
         }
     }
@@ -333,7 +375,7 @@ class MirrorA11yService : AccessibilityService() {
         if (!wheelActive && !wheelTickPending) return
         wheelActive = false
         wheelStroke = null
-        main.removeCallbacks(wheelTick)
+        inputHandler.removeCallbacks(wheelTick)
         wheelTickPending = false
     }
 
@@ -366,7 +408,7 @@ class MirrorA11yService : AccessibilityService() {
             return
         }
         gestureBusy = true
-        val ok = runCatching { dispatchGesture(next, gestureCb, main) }.getOrDefault(false)
+        val ok = runCatching { dispatchGesture(next, gestureCb, inputHandler) }.getOrDefault(false)
         if (!ok) {
             gestureBusy = false
             pumpGesture()
@@ -425,7 +467,7 @@ class MirrorA11yService : AccessibilityService() {
             return
         }
         val g = GestureDescription.Builder().addStroke(stroke).build()
-        val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
+        val ok = runCatching { dispatchGesture(g, null, inputHandler) }.getOrDefault(false)
         if (ok) {
             stDownOk++
             dragStroke = stroke
@@ -474,7 +516,7 @@ class MirrorA11yService : AccessibilityService() {
             return false
         }
         val ok = runCatching {
-            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, main)
+            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, inputHandler)
         }.getOrDefault(false)
         if (!ok) {
             failDrag()
