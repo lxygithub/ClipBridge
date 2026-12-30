@@ -1212,8 +1212,10 @@ async fn handle_conn(
                                             continue;
                                         }
                                     }
-                                } else if batch.len() > 24 {
-                                    // 积压超过 24 帧（60fps 下 >400ms）：才丢旧帧并重新对齐（正常不会触发）
+                                } else if batch.len() > 60 {
+                                    // 积压超过 60 帧（100fps 下 >0.6s）才丢旧帧跳关键帧。之前阈值 24 太敏感：
+                                    // 一次几百毫秒的到达抖动就会触发「丢帧→要 IDR→等大关键帧」，切页瞬间白卡一下。
+                                    // 解码本身每帧只要 1~2ms，几十帧的窟窿直接按序追完更平滑。
                                     stat_drops += batch.len() as u64;
                                     match batch.iter().rposition(|p| h264::is_keyframe(p)) {
                                         Some(pos) => start = pos,

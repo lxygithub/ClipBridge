@@ -41,7 +41,9 @@ object MirrorProjection {
     // 576x1280 像素少 36%，全屏切换动画/快速滚动时编码器不堆积（之前 enclat 会飙到 100~230ms，画面一顿一顿）。
     private const val MAX_LONG_SIDE = 1280
     private const val FRAME_RATE = 60
-    private const val BITRATE = 6_000_000
+    // 8Mbps（scrcpy 默认）：整屏切换动画/高速滚动时 VBR 有足够余量，编码器不会因为攒帧排队
+    // （6M 时切页瞬间 enclat 会飙到 240~254ms，画面卡 0.25s）；静止页面几乎不发数据。
+    private const val BITRATE = 8_000_000
     // 发送队列最多攒几帧（60fps 下 12 帧 = 200ms）：只用来吸收网络/调度抖动
     private const val SEND_QUEUE_FRAMES = 12
 
@@ -107,8 +109,9 @@ object MirrorProjection {
                 // 实时优先级；desired encoder latency=0 帧（设备支持时输出不攒帧）
                 runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
-                // 周期关键帧 3 秒：异常丢帧后最多等 3 秒也能重新对齐（正常情况下不触发丢帧逻辑）
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
+                // 周期关键帧 8 秒（scrcpy 默认 10s）：I 帧体积大、编码重，切页/滚动时撞上周期 I 帧容易
+                // 排队卡顿；异常丢帧时 PC 会立刻请求关键帧（几十毫秒），不依赖这个周期兜底
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 8)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
