@@ -36,10 +36,12 @@ import java.util.concurrent.TimeUnit
 object MirrorProjection {
     private const val TAG = "MirrorProjection"
     // 参考 scrcpy 的取向：屏幕在动就按显示节奏出帧（60fps）、给足码率，不靠降帧率/丢帧省资源。
-    // 720x1600 是 16 的倍数，60fps 下硬件编码器负载可控。
-    private const val MAX_LONG_SIDE = 1600
+    // 长边 1280（1080x2400 → 576x1280，均为 16 倍数、比例与屏幕一致）：
+    // PC 端投屏窗按手机比例自适应后画面区只有 350~450px 宽，720x1600 编码纯属浪费；
+    // 576x1280 像素少 36%，全屏切换动画/快速滚动时编码器不堆积（之前 enclat 会飙到 100~230ms，画面一顿一顿）。
+    private const val MAX_LONG_SIDE = 1280
     private const val FRAME_RATE = 60
-    private const val BITRATE = 8_000_000
+    private const val BITRATE = 6_000_000
     // 发送队列最多攒几帧（60fps 下 12 帧 = 200ms）：只用来吸收网络/调度抖动
     private const val SEND_QUEUE_FRAMES = 12
 

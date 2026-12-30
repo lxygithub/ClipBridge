@@ -301,6 +301,8 @@ pub struct App {
     mirror_dib: Mutex<Option<(u64, clipimg::Thumb)>>,
     /// 左键按在投屏画面上：上一次已发送的光标位置 + 发送时刻（按下开始、松手清空）
     mirror_down: Mutex<Option<MirrorDrag>>,
+    /// 右键按下的位置与时刻：短按=返回键，按住 ≥450ms=长按（手机端 600ms 长按）
+    mirror_rdown: Mutex<Option<(POINT, Instant)>>,
     /// 投屏帧版本号（每来一帧 +1，DIB 缓存据此重建）
     mirror_ver: std::sync::atomic::AtomicU64,
     /// 是否让手机进入伪熄屏（黑幕）: 0 否 1 是
@@ -329,8 +331,11 @@ pub struct MirrorFrame {
     pub pixels: Vec<u8>,
 }
 
-/// 投屏拖动状态：最近一次发给手机的坐标 + 时间（保活用）。
+/// 投屏拖动状态：按下起点、最近一次发给手机的坐标 + 时间（保活用）。
 struct MirrorDrag {
+    /// 按下时的坐标：前 180ms 内位移 <5px 的抖动当作「按住不动」（长按），不当拖动发出去
+    origin: POINT,
+    down_at: Instant,
     sent: POINT,
     at: Instant,
 }
@@ -412,6 +417,7 @@ impl App {
             mirror_frame: Mutex::new(None),
             mirror_dib: Mutex::new(None),
             mirror_down: Mutex::new(None),
+            mirror_rdown: Mutex::new(None),
             mirror_ver: std::sync::atomic::AtomicU64::new(0),
             mirror_blackout: AtomicIsize::new(0),
             mirror_gain: Mutex::new(1.0),
@@ -1658,7 +1664,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             Some(d) => {
                                 let dx = (pt.x - d.sent.x) as i64;
                                 let dy = (pt.y - d.sent.y) as i64;
-                                if (dx * dx + dy * dy) >= 1 && d.at.elapsed().as_millis() >= 6 {
+                                // 按下 180ms 内 <5px 的抖动当作按住不动（长按），不当作拖动发出去
+                                let ox = (pt.x - d.origin.x) as i64;
+                                let oy = (pt.y - d.origin.y) as i64;
+                                let dead = d.down_at.elapsed().as_millis() < 180
+                                    && ox * ox + oy * oy < 25;
+                                if !dead && (dx * dx + dy * dy) >= 1 && d.at.elapsed().as_millis() >= 2 {
                                     d.sent = pt;
                                     d.at = Instant::now();
                                     let mut rc: RECT = std::mem::zeroed();
@@ -1749,7 +1760,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if hit(&vid, pt) {
                     // 按下就立刻把 down 发给手机（真手指按下：马上有按压反馈），
                     // 之后的 move 持续续手势、松开再发 up——不再等松开才补一个 tap/drag。
-                    *(*app).mirror_down.lock().unwrap() = Some(MirrorDrag { sent: pt, at: Instant::now() });
+                    *(*app).mirror_down.lock().unwrap() = Some(MirrorDrag {
+                        origin: pt,
+                        down_at: Instant::now(),
+                        sent: pt,
+                        at: Instant::now(),
+                    });
                     SetCapture(hwnd);
                     SetTimer(hwnd, TIMER_MIRROR_DRAG, 8, None);
                     (*app).send_input(&mirror_json_xy("down", &vid, pt));
@@ -1757,10 +1773,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_RBUTTONDOWN => {
+            if is_hist && (*app).page() == 2 && (*app).mirror_state() == 2 {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let pt = POINT {
+                    x: (((lp & 0xFFFF) as i16) as i32),
+                    y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                };
+                let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                *(*app).mirror_rdown.lock().unwrap() =
+                    if hit(&vid, pt) { Some((pt, Instant::now())) } else { None };
+            }
+            0
+        }
         WM_RBUTTONUP => {
             if is_hist && (*app).page() == 2 && (*app).mirror_state() == 2 {
-                // 右键 = 返回键
-                (*app).send_input("{\"op\":\"key\",\"k\":\"back\"}");
+                let rdown = (*app).mirror_rdown.lock().unwrap().take();
+                let held = rdown.map(|(_, t)| t.elapsed().as_millis() >= 450).unwrap_or(false);
+                if held {
+                    // 在画面上按住右键 ≥450ms = 长按（手机端打一个 600ms 的按压，触发长按菜单）
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let pt = POINT {
+                        x: (((lp & 0xFFFF) as i16) as i32),
+                        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                    };
+                    let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                    let cpt = POINT {
+                        x: pt.x.clamp(vid.left, (vid.right - 1).max(vid.left)),
+                        y: pt.y.clamp(vid.top, (vid.bottom - 1).max(vid.top)),
+                    };
+                    (*app).send_input(&mirror_json_xy("long", &vid, cpt));
+                } else {
+                    // 右键短按 = 返回键
+                    (*app).send_input("{\"op\":\"key\",\"k\":\"back\"}");
+                }
             }
             0
         }
@@ -3189,7 +3237,7 @@ unsafe fn draw_mirror(hdc: HDC, app: &App, w: i32, h: i32) {
         // 底部提示 + 「停止投屏」
         text_in(
             hdc,
-            "左键=点按 · 拖拽=滑动 · 右键=返回 · 滚轮=滚动 · 键盘=输入",
+            "左键点按/拖动 · 按住左键=长按 · 右键=返回 · 长按右键=长按 · 滚轮=滚动",
             RECT {
                 left: area.left + 16,
                 top: area.bottom - 40,
