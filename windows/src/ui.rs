@@ -333,7 +333,7 @@ pub struct MirrorFrame {
 
 /// 投屏拖动状态：按下起点、最近一次发给手机的坐标 + 时间（保活用）。
 struct MirrorDrag {
-    /// 按下时的坐标：前 180ms 内位移 <5px 的抖动当作「按住不动」（长按），不当拖动发出去
+    /// 按下时的坐标：前 120ms 内位移 <5px 的抖动当作「按住不动」（长按），不当拖动发出去
     origin: POINT,
     down_at: Instant,
     sent: POINT,
@@ -1664,10 +1664,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             Some(d) => {
                                 let dx = (pt.x - d.sent.x) as i64;
                                 let dy = (pt.y - d.sent.y) as i64;
-                                // 按下 180ms 内 <5px 的抖动当作按住不动（长按），不当作拖动发出去
+                                // 按下 120ms 内 <5px 的抖动当作按住不动（长按），不当作拖动发出去
                                 let ox = (pt.x - d.origin.x) as i64;
                                 let oy = (pt.y - d.origin.y) as i64;
-                                let dead = d.down_at.elapsed().as_millis() < 180
+                                let dead = d.down_at.elapsed().as_millis() < 120
                                     && ox * ox + oy * oy < 25;
                                 if !dead && (dx * dx + dy * dy) >= 1 && d.at.elapsed().as_millis() >= 2 {
                                     d.sent = pt;

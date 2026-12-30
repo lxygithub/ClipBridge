@@ -50,11 +50,15 @@ class MirrorA11yService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MirrorA11y"
-        /** 每段连续手势的时长：按屏幕帧节奏切片（8ms 一段，匹配 120Hz 触控采样） */
-        private const val DRAG_SLICE_MS = 8L
-        private const val DRAG_END_MS = 8L
-        /** 滚轮滑动后在终点按住的时间：>100ms 让 VelocityTracker 最后窗口里没有位移，松手速度≈0，不触发 fling */
-        private const val SCROLL_HOLD_MS = 120L
+        /** 每段连续手势的时长：按屏幕帧节奏切片（6ms 一段，匹配 120Hz 触控/显示采样） */
+        private const val DRAG_SLICE_MS = 6L
+        private const val DRAG_END_MS = 6L
+        /** 滚轮：虚拟手指每个切片 8ms，最高移动速度（px/s），松手前先在终点静止 WHEEL_HOLD_MS 再抬起 */
+        private const val WHEEL_SLICE_MS = 8L
+        private const val WHEEL_SPEED_PX_PER_S = 2600f
+        private const val WHEEL_HOLD_MS = 130L
+        /** 一格滚轮移动的屏高比例（0.035*2400 ≈ 84px，接近桌面滚轮 3~4 行） */
+        private const val WHEEL_STEP_RATIO = 0.035f
         /**
          * 最近一次注入的时间戳（uptimeMillis*1000，us）：编码回调取走并清零，
          * 这样每个采样都是「这次注入 → 紧随其后的第一帧编码输出」，不会被静止期拉偏。
@@ -146,14 +150,10 @@ class MirrorA11yService : AccessibilityService() {
             "scroll" -> {
                 val x = (o.optDouble("x", 0.5) * w).toFloat()
                 val y = (o.optDouble("y", 0.5) * h).toFloat()
-                // dir=up：内容往上看（手指向下划）；dir=down：内容往下翻（手指向上划）
+                // dir=up：内容往上看（手指往下划）；dir=down：内容往下翻（手指往上划）
                 val up = o.optString("dir") == "up"
-                val n = o.optInt("n", 1).coerceIn(1, 4)
-                // 一格滚轮 ≈ 4.5% 屏高（原来 16%，长页面上稍滚一点就滚飞）；多格按比例加长
-                val d = h * 0.045f * n
-                val ms = 100L + 30L * (n - 1)
-                if (up) scrollSwipe(x, y, (y + d).coerceAtMost(h), ms)
-                else scrollSwipe(x, y, (y - d).coerceAtLeast(0f), ms)
+                val n = o.optInt("n", 1).coerceIn(1, 3)
+                onWheel(x, y, up, n)
             }
             "key" -> when (o.optString("k")) {
                 "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -167,7 +167,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun tapAt(x: Float, y: Float, durationMs: Long) {
-        scrollGen++
+        wheelCancel()
         stTap++
         val path = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
@@ -177,7 +177,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-        scrollGen++
+        wheelCancel()
         stSwipe++
         val path = Path().apply {
             moveTo(x1, y1)
@@ -189,46 +189,151 @@ class MirrorA11yService : AccessibilityService() {
         dispatchRemote(g)
     }
 
-    /**
-     * 滚轮：短 swipe 走固定距离，到终点后再发一段「原地按住」再抬手。
-     * 不用长 swipe 是因为松手速度稍大就会触发长列表的 fling 惯性，稍微滚一点就滚出去十几屏；
-     * 停住 >100ms 后再 up，VelocityTracker 最近窗口里没有位移，松手速度≈0，滚动距离完全可控。
-     */
-    private var scrollGen = 0
+    // ---- 滚轮：一根「虚拟手指」连续滑动 ----
+    //
+    // 之前一格滚轮 = 一段独立 swipe + 停住再抬手：每格只有 6~10 帧画面，中间还停 120ms，
+    // 快速滚轮时后一格直接取消前一格，滚起来一卡一卡。
+    // 现在滚轮按住不动，把每格滚轮量累加成一个目标位移（一格约 3.5% 屏高），
+    // 主线程按 8ms 切片以固定速度（2600px/s）把手指朝目标推过去：连续滚 = 连续 60fps 滚动；
+    // 停下来后手指在原地静止 ≥130ms 再抬起，松手速度≈0 不会触发 fling。
+    private var wheelActive = false
+    private var wheelStroke: GestureDescription.StrokeDescription? = null
+    private var wheelX = 0f
+    private var wheelLastY = 0f
+    private var wheelTargetY = 0f
+    private var wheelLastEmitAt = 0L
+    private var wheelArrivedAt = 0L
+    private var wheelTickPending = false
 
-    private fun scrollSwipe(x: Float, y0: Float, y1: Float, ms: Long) {
-        if (dragActive || kotlin.math.abs(y1 - y0) < 1f) return
-        scrollGen++
-        val gen = scrollGen
-        stSwipe++
-        val path = Path().apply {
-            moveTo(x, y0)
-            lineTo(x, y1)
+    private fun onWheel(x: Float, y: Float, up: Boolean, n: Int) {
+        if (dragActive) return
+        val h = resources.displayMetrics.heightPixels.toFloat()
+        if (!wheelActive) {
+            gestureQueue.clear()
+            gestureBusy = false
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = try {
+                GestureDescription.StrokeDescription(path, 0, WHEEL_SLICE_MS, true)
+            } catch (_: Throwable) {
+                return
+            }
+            val ok = runCatching {
+                dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
+            }.getOrDefault(false)
+            if (!ok) return
+            wheelStroke = stroke
+            wheelX = x
+            wheelLastY = y
+            wheelTargetY = y
+            wheelLastEmitAt = android.os.SystemClock.uptimeMillis()
+            wheelActive = true
+            stDownOk++
         }
-        val stroke = try {
-            GestureDescription.StrokeDescription(path, 0, ms, true)
+        // 方向：up（内容往上看）= 手指往下划（y 变大）
+        val step = h * WHEEL_STEP_RATIO * n
+        wheelTargetY = (wheelTargetY + if (up) step else -step).coerceIn(1f, h - 1f)
+        wheelArrivedAt = 0L
+        ensureWheelTick(0L)
+    }
+
+    private fun ensureWheelTick(delay: Long) {
+        if (!wheelActive) return
+        if (wheelTickPending) {
+            if (delay > 0L) return
+            main.removeCallbacks(wheelTick)
+        }
+        wheelTickPending = true
+        main.postDelayed(wheelTick, delay)
+    }
+
+    private val wheelTick = object : Runnable {
+        override fun run() {
+            wheelTickPending = false
+            if (!wheelActive) return
+            val now = android.os.SystemClock.uptimeMillis()
+            val lastR = Math.round(wheelLastY)
+            val targetR = Math.round(wheelTargetY)
+            if (targetR != lastR) {
+                val maxStep = WHEEL_SPEED_PX_PER_S * WHEEL_SLICE_MS / 1000f
+                var ny = wheelLastY + (wheelTargetY - wheelLastY).coerceIn(-maxStep, maxStep)
+                // 每段至少跨过 1px（取整后要变），否则这一帧没有任何触点变化
+                if (Math.round(ny) == lastR) {
+                    ny = if (targetR > lastR) (lastR + 1).toFloat() else (lastR - 1).toFloat()
+                }
+                if (wheelEmit(ny)) {
+                    val wait = (WHEEL_SLICE_MS -
+                        (android.os.SystemClock.uptimeMillis() - wheelLastEmitAt)).coerceAtLeast(0L)
+                    ensureWheelTick(wait)
+                }
+                return
+            }
+            // 已经走到目标：在终点静止够 WHEEL_HOLD_MS 再抬手
+            if (wheelArrivedAt == 0L) wheelArrivedAt = now
+            val still = now - wheelArrivedAt
+            if (still >= WHEEL_HOLD_MS) {
+                wheelLift()
+            } else {
+                ensureWheelTick(WHEEL_HOLD_MS - still + 2)
+            }
+        }
+    }
+
+    private fun wheelEmit(ny: Float): Boolean {
+        val cur = wheelStroke ?: return false
+        val path = Path().apply {
+            moveTo(wheelX, wheelLastY)
+            lineTo(wheelX, ny)
+        }
+        val next = try {
+            cur.continueStroke(path, 0, WHEEL_SLICE_MS, true)
         } catch (_: Throwable) {
-            return
+            null
+        }
+        if (next == null) {
+            wheelCancel()
+            return false
         }
         val ok = runCatching {
-            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
+            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, main)
         }.getOrDefault(false)
-        if (!ok) return
-        main.postDelayed({
-            // 期间有新的点击/拖动/滚轮，这条手势已经被取消或替换，不再续
-            if (gen != scrollGen || dragActive) return@postDelayed
-            val hold = Path().apply { moveTo(x, y1) }
-            val up = try {
-                stroke.continueStroke(hold, 0, SCROLL_HOLD_MS, false)
-            } catch (_: Throwable) {
-                null
+        if (!ok) {
+            wheelCancel()
+            return false
+        }
+        wheelStroke = next
+        wheelLastY = ny
+        wheelLastEmitAt = android.os.SystemClock.uptimeMillis()
+        stMoveOk++
+        return true
+    }
+
+    private fun wheelLift() {
+        val cur = wheelStroke
+        wheelActive = false
+        wheelStroke = null
+        main.removeCallbacks(wheelTick)
+        wheelTickPending = false
+        if (cur == null) return
+        // 零长度续段：手指原地抬起（已静止 ≥130ms，VelocityTracker 最近窗口无位移 → 不触发 fling）
+        val path = Path().apply { moveTo(wheelX, wheelLastY) }
+        val up = try {
+            cur.continueStroke(path, 0, WHEEL_SLICE_MS, false)
+        } catch (_: Throwable) {
+            null
+        }
+        if (up != null) {
+            runCatching {
+                dispatchGesture(GestureDescription.Builder().addStroke(up).build(), null, main)
             }
-            if (up != null) {
-                runCatching {
-                    dispatchGesture(GestureDescription.Builder().addStroke(up).build(), null, main)
-                }
-            }
-        }, ms + 4)
+        }
+    }
+
+    private fun wheelCancel() {
+        if (!wheelActive && !wheelTickPending) return
+        wheelActive = false
+        wheelStroke = null
+        main.removeCallbacks(wheelTick)
+        wheelTickPending = false
     }
 
     // 手势串行队列：无障碍服务同一时刻只能派发一个手势，连续点按/滚轮时后面的会被系统拒掉。
@@ -284,6 +389,7 @@ class MirrorA11yService : AccessibilityService() {
     private var dragTargetY = 0f
     private var dragLastEmitAt = 0L
     private var dragActive = false
+    private var dragTickPending = false
     // 连续手势派发失败时退化为「松开时补一段 swipe」（旧行为）：至少拖动还能用，不会变成一串失效点按
     private var dragFallback = false
     private var dragStartX = 0f
@@ -306,9 +412,10 @@ class MirrorA11yService : AccessibilityService() {
     @Volatile private var stQMax = 0L
 
     private fun startDrag(x: Float, y: Float) {
-        // 新按下：丢掉之前排队的离散手势，避免队列里排着的滑动和手指冲突
-        scrollGen++
+        // 新按下：丢掉之前排队的离散手势/滚轮，避免和手指冲突
+        wheelCancel()
         main.removeCallbacks(dragTick)
+        dragTickPending = false
         gestureQueue.clear()
         gestureBusy = false
         dragStartX = x
@@ -349,19 +456,21 @@ class MirrorA11yService : AccessibilityService() {
         dragFallback = true
         dragActive = false
         dragStroke = null
+        dragTickPending = false
         main.removeCallbacks(dragTick)
     }
 
     /** 拍子：把当前位置朝最新目标点续一小段；还没走到就在下一拍继续。 */
     private val dragTick = object : Runnable {
         override fun run() {
+            dragTickPending = false
             if (!dragActive || dragFallback) return
             dragEmit()
             if (!dragActive || dragFallback) return
             if (!sameRounded(dragTargetX, dragTargetY, dragLastX, dragLastY)) {
                 val wait = (DRAG_SLICE_MS -
                     (android.os.SystemClock.uptimeMillis() - dragLastEmitAt)).coerceAtLeast(0L)
-                main.removeCallbacks(this)
+                dragTickPending = true
                 main.postDelayed(this, wait)
             }
         }
@@ -404,14 +513,24 @@ class MirrorA11yService : AccessibilityService() {
         dragTargetX = x
         dragTargetY = y
         if (sameRounded(x, y, dragLastX, dragLastY)) return
-        // 按节拍续段：距上一段派发不足一个切片就等到切片结束，保证排队事件永远不超过一段
+        // 按节拍续段：距上一段已过一个切片就立刻派发（不绕主线程事件队列一轮），
+        // 否则排到切片结束再发，保证排队中的触摸事件永远不超过一段
         val wait = (DRAG_SLICE_MS -
             (android.os.SystemClock.uptimeMillis() - dragLastEmitAt)).coerceAtLeast(0L)
-        main.removeCallbacks(dragTick)
-        main.postDelayed(dragTick, wait)
+        if (wait <= 0L) {
+            if (dragTickPending) {
+                main.removeCallbacks(dragTick)
+                dragTickPending = false
+            }
+            dragEmit()
+        } else if (!dragTickPending) {
+            dragTickPending = true
+            main.postDelayed(dragTick, wait)
+        }
     }
 
     private fun endDrag(x: Float, y: Float) {
+        dragTickPending = false
         main.removeCallbacks(dragTick)
         if (dragFallback || !dragActive || dragStroke == null) {
             dragActive = false
