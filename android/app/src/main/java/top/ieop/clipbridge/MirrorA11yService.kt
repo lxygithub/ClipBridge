@@ -50,12 +50,13 @@ class MirrorA11yService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MirrorA11y"
-        /** 每段连续手势的时长：按屏幕帧节奏切片（6ms 一段，匹配 120Hz 触控/显示采样） */
-        private const val DRAG_SLICE_MS = 6L
-        private const val DRAG_END_MS = 6L
+        /** 拖动每段 stroke 的时长：用「距上一段的真实经过时间」，上限 48ms（久停后移动不出现长拖尾） */
+        private const val DRAG_MAX_MS = 48L
+        /** 按下时那一下 DOWN 手势的时长（只需几十微秒内落地，取小值） */
+        private const val DRAG_DOWN_MS = 4L
         /** 滚轮：虚拟手指每个切片 8ms，最高移动速度（px/s），松手前先在终点静止 WHEEL_HOLD_MS 再抬起 */
         private const val WHEEL_SLICE_MS = 8L
-        private const val WHEEL_SPEED_PX_PER_S = 2600f
+        private const val WHEEL_SPEED_PX_PER_S = 1600f
         private const val WHEEL_HOLD_MS = 130L
         /** 一格滚轮移动的屏高比例（0.035*2400 ≈ 84px，接近桌面滚轮 3~4 行） */
         private const val WHEEL_STEP_RATIO = 0.035f
@@ -374,22 +375,18 @@ class MirrorA11yService : AccessibilityService() {
 
     // ---- 实时触摸流：电脑按下/拖动/抬起 → down / move / up，连续手势（continueStroke） ----
     //
-    // AOSP MotionEventInjector 的时序规则：新派发的 gesture 若在上一个还在播时到达，会被排到
-    // 「上一个 gesture 最后一个事件的时刻」之后（mLastScheduledEventTime），按顺序慢慢播。
-    // 所以不能每个 move 都续一段长 stroke（原来 450ms/段 + 120ms 保活）：队列会越排越长，
-    // 触摸按 450ms/段慢动作重放，松手后画面还在拖，延迟累积到几秒 —— 这就是「不跟手」。
-    //
-    // 现在按屏幕帧节奏切片（DRAG_SLICE_MS≈16ms）：主线程每拍最多续一段、只朝最新目标点走，
-    // 两次 move 之间的多余位置直接合并；静止按住时不派发（指针保持按下，不需要保活事件）；
-    // 抬手用最后一小段 willContinue=false 收尾。任意时刻排队中的触摸事件最多只有一段。
+    // 参考 RustDesk 的 InputService（同为无障碍 dispatchGesture，没有 ADB/root）：
+    // 每来一个鼠标 move 就**立刻**续一段 continueStroke，时长 = 「距上一段的真实经过时间」，
+    // 不再用固定切片/攒批。这样每段手势正好占用真实流逝的时间：AOSP MotionEventInjector
+    // 按 mLastScheduledEventTime 顺序排期时不会积压（之前每段固定 450ms 会越排越长变慢动作），
+    // 而且框架会按屏幕刷新率在时长内插值出中间触点——鼠标 30Hz 也能滑出 120Hz 连续轨迹，
+    // 不会像固定 6ms 切片那样「瞬移一下再停一下」。时长上限 DRAG_MAX_MS 防止久按后拖出长拖尾；
+    // 静止按住不派发，指针保持按下（长按自然成立）。
     private var dragStroke: GestureDescription.StrokeDescription? = null
     private var dragLastX = 0f
     private var dragLastY = 0f
-    private var dragTargetX = 0f
-    private var dragTargetY = 0f
     private var dragLastEmitAt = 0L
     private var dragActive = false
-    private var dragTickPending = false
     // 连续手势派发失败时退化为「松开时补一段 swipe」（旧行为）：至少拖动还能用，不会变成一串失效点按
     private var dragFallback = false
     private var dragStartX = 0f
@@ -414,19 +411,15 @@ class MirrorA11yService : AccessibilityService() {
     private fun startDrag(x: Float, y: Float) {
         // 新按下：丢掉之前排队的离散手势/滚轮，避免和手指冲突
         wheelCancel()
-        main.removeCallbacks(dragTick)
-        dragTickPending = false
         gestureQueue.clear()
         gestureBusy = false
         dragStartX = x
         dragStartY = y
         dragStartAt = android.os.SystemClock.uptimeMillis()
         dragFallback = false
-        dragTargetX = x
-        dragTargetY = y
         val path = Path().apply { moveTo(x, y) }
         val stroke = try {
-            GestureDescription.StrokeDescription(path, 0, DRAG_SLICE_MS, true)
+            GestureDescription.StrokeDescription(path, 0, DRAG_DOWN_MS, true)
         } catch (_: Throwable) {
             stDownFail++; dragFallback = true; stFallback++
             return
@@ -456,37 +449,23 @@ class MirrorA11yService : AccessibilityService() {
         dragFallback = true
         dragActive = false
         dragStroke = null
-        dragTickPending = false
-        main.removeCallbacks(dragTick)
     }
 
-    /** 拍子：把当前位置朝最新目标点续一小段；还没走到就在下一拍继续。 */
-    private val dragTick = object : Runnable {
-        override fun run() {
-            dragTickPending = false
-            if (!dragActive || dragFallback) return
-            dragEmit()
-            if (!dragActive || dragFallback) return
-            if (!sameRounded(dragTargetX, dragTargetY, dragLastX, dragLastY)) {
-                val wait = (DRAG_SLICE_MS -
-                    (android.os.SystemClock.uptimeMillis() - dragLastEmitAt)).coerceAtLeast(0L)
-                dragTickPending = true
-                main.postDelayed(this, wait)
-            }
-        }
-    }
-
-    /** 派发一段到当前目标点的短 stroke；返回是否真的派发了一段。 */
-    private fun dragEmit(): Boolean {
+    /**
+     * 立刻把手指从上一个点续到 (x, y)，时长 = 距上一段的真实经过时间（1..DRAG_MAX_MS）。
+     * willContinue=false 用于抬手收尾（结束时同样用真实间隔，手指自然滑到终点再抬起）。
+     */
+    private fun emitDragTo(x: Float, y: Float, willContinue: Boolean): Boolean {
         val cur = dragStroke
         if (!dragActive || dragFallback || cur == null) return false
-        if (sameRounded(dragTargetX, dragTargetY, dragLastX, dragLastY)) return false
+        val now = android.os.SystemClock.uptimeMillis()
+        val dur = (now - dragLastEmitAt).coerceIn(1L, DRAG_MAX_MS)
         val path = Path().apply {
             moveTo(dragLastX, dragLastY)
-            lineTo(dragTargetX, dragTargetY)
+            lineTo(x, y)
         }
         val next = try {
-            cur.continueStroke(path, 0, DRAG_SLICE_MS, true)
+            cur.continueStroke(path, 0, dur, willContinue)
         } catch (_: Throwable) {
             null
         }
@@ -494,44 +473,28 @@ class MirrorA11yService : AccessibilityService() {
             failDrag()
             return false
         }
-        val g = GestureDescription.Builder().addStroke(next).build()
-        val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
+        val ok = runCatching {
+            dispatchGesture(GestureDescription.Builder().addStroke(next).build(), null, main)
+        }.getOrDefault(false)
         if (!ok) {
             failDrag()
             return false
         }
-        stMoveOk++
         dragStroke = next
-        dragLastX = dragTargetX
-        dragLastY = dragTargetY
-        dragLastEmitAt = android.os.SystemClock.uptimeMillis()
+        dragLastX = x
+        dragLastY = y
+        dragLastEmitAt = now
+        if (willContinue) stMoveOk++ else stEndOk++
         return true
     }
 
     private fun dragMove(x: Float, y: Float) {
         if (dragFallback || !dragActive) return
-        dragTargetX = x
-        dragTargetY = y
         if (sameRounded(x, y, dragLastX, dragLastY)) return
-        // 按节拍续段：距上一段已过一个切片就立刻派发（不绕主线程事件队列一轮），
-        // 否则排到切片结束再发，保证排队中的触摸事件永远不超过一段
-        val wait = (DRAG_SLICE_MS -
-            (android.os.SystemClock.uptimeMillis() - dragLastEmitAt)).coerceAtLeast(0L)
-        if (wait <= 0L) {
-            if (dragTickPending) {
-                main.removeCallbacks(dragTick)
-                dragTickPending = false
-            }
-            dragEmit()
-        } else if (!dragTickPending) {
-            dragTickPending = true
-            main.postDelayed(dragTick, wait)
-        }
+        emitDragTo(x, y, true)
     }
 
     private fun endDrag(x: Float, y: Float) {
-        dragTickPending = false
-        main.removeCallbacks(dragTick)
         if (dragFallback || !dragActive || dragStroke == null) {
             dragActive = false
             dragStroke = null
@@ -540,29 +503,13 @@ class MirrorA11yService : AccessibilityService() {
             swipeOrTap(dragStartX, dragStartY, x, y)
             return
         }
-        dragTargetX = x
-        dragTargetY = y
-        val path = Path().apply {
-            moveTo(dragLastX, dragLastY)
-            lineTo(x, y)
-        }
-        val next = try {
-            dragStroke?.continueStroke(path, 0, DRAG_END_MS, false)
-        } catch (_: Throwable) {
-            null
-        }
+        val ok = emitDragTo(x, y, false)
         dragActive = false
         dragStroke = null
-        if (next != null) {
-            val g = GestureDescription.Builder().addStroke(next).build()
-            val ok = runCatching { dispatchGesture(g, null, main) }.getOrDefault(false)
-            if (ok) {
-                stEndOk++
-                return
-            }
+        if (!ok) {
+            stEndFail++
+            swipeOrTap(dragStartX, dragStartY, x, y)
         }
-        stEndFail++
-        swipeOrTap(dragStartX, dragStartY, x, y)
     }
 
     private fun swipeOrTap(x1: Float, y1: Float, x2: Float, y2: Float) {
