@@ -50,9 +50,11 @@ class MirrorA11yService : AccessibilityService() {
 
     companion object {
         private const val TAG = "MirrorA11y"
-        /** 每段连续手势的时长：按屏幕帧节奏切片（~16ms 一段），排队延迟最多一段 */
-        private const val DRAG_SLICE_MS = 16L
-        private const val DRAG_END_MS = 12L
+        /** 每段连续手势的时长：按屏幕帧节奏切片（8ms 一段，匹配 120Hz 触控采样） */
+        private const val DRAG_SLICE_MS = 8L
+        private const val DRAG_END_MS = 8L
+        /** 滚轮滑动后在终点按住的时间：>100ms 让 VelocityTracker 最后窗口里没有位移，松手速度≈0，不触发 fling */
+        private const val SCROLL_HOLD_MS = 120L
         /**
          * 最近一次注入的时间戳（uptimeMillis*1000，us）：编码回调取走并清零，
          * 这样每个采样都是「这次注入 → 紧随其后的第一帧编码输出」，不会被静止期拉偏。
@@ -146,9 +148,12 @@ class MirrorA11yService : AccessibilityService() {
                 val y = (o.optDouble("y", 0.5) * h).toFloat()
                 // dir=up：内容往上看（手指向下划）；dir=down：内容往下翻（手指向上划）
                 val up = o.optString("dir") == "up"
-                val d = h * 0.16f
-                if (up) swipe(x, (y - d).coerceAtLeast(0f), x, (y + d).coerceAtMost(h), 130L)
-                else swipe(x, (y + d).coerceAtMost(h), x, (y - d).coerceAtLeast(0f), 130L)
+                val n = o.optInt("n", 1).coerceIn(1, 4)
+                // 一格滚轮 ≈ 4.5% 屏高（原来 16%，长页面上稍滚一点就滚飞）；多格按比例加长
+                val d = h * 0.045f * n
+                val ms = 100L + 30L * (n - 1)
+                if (up) scrollSwipe(x, y, (y + d).coerceAtMost(h), ms)
+                else scrollSwipe(x, y, (y - d).coerceAtLeast(0f), ms)
             }
             "key" -> when (o.optString("k")) {
                 "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -162,6 +167,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun tapAt(x: Float, y: Float, durationMs: Long) {
+        scrollGen++
         stTap++
         val path = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
@@ -171,6 +177,7 @@ class MirrorA11yService : AccessibilityService() {
     }
 
     private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        scrollGen++
         stSwipe++
         val path = Path().apply {
             moveTo(x1, y1)
@@ -180,6 +187,48 @@ class MirrorA11yService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
             .build()
         dispatchRemote(g)
+    }
+
+    /**
+     * 滚轮：短 swipe 走固定距离，到终点后再发一段「原地按住」再抬手。
+     * 不用长 swipe 是因为松手速度稍大就会触发长列表的 fling 惯性，稍微滚一点就滚出去十几屏；
+     * 停住 >100ms 后再 up，VelocityTracker 最近窗口里没有位移，松手速度≈0，滚动距离完全可控。
+     */
+    private var scrollGen = 0
+
+    private fun scrollSwipe(x: Float, y0: Float, y1: Float, ms: Long) {
+        if (dragActive || kotlin.math.abs(y1 - y0) < 1f) return
+        scrollGen++
+        val gen = scrollGen
+        stSwipe++
+        val path = Path().apply {
+            moveTo(x, y0)
+            lineTo(x, y1)
+        }
+        val stroke = try {
+            GestureDescription.StrokeDescription(path, 0, ms, true)
+        } catch (_: Throwable) {
+            return
+        }
+        val ok = runCatching {
+            dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, main)
+        }.getOrDefault(false)
+        if (!ok) return
+        main.postDelayed({
+            // 期间有新的点击/拖动/滚轮，这条手势已经被取消或替换，不再续
+            if (gen != scrollGen || dragActive) return@postDelayed
+            val hold = Path().apply { moveTo(x, y1) }
+            val up = try {
+                stroke.continueStroke(hold, 0, SCROLL_HOLD_MS, false)
+            } catch (_: Throwable) {
+                null
+            }
+            if (up != null) {
+                runCatching {
+                    dispatchGesture(GestureDescription.Builder().addStroke(up).build(), null, main)
+                }
+            }
+        }, ms + 4)
     }
 
     // 手势串行队列：无障碍服务同一时刻只能派发一个手势，连续点按/滚轮时后面的会被系统拒掉。
@@ -258,6 +307,7 @@ class MirrorA11yService : AccessibilityService() {
 
     private fun startDrag(x: Float, y: Float) {
         // 新按下：丢掉之前排队的离散手势，避免队列里排着的滑动和手指冲突
+        scrollGen++
         main.removeCallbacks(dragTick)
         gestureQueue.clear()
         gestureBusy = false

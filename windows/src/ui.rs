@@ -22,6 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     DT_RIGHT, DT_END_ELLIPSIS, BitBlt, SRCCOPY, SaveDC, RestoreDC, IntersectClipRect,
     DT_WORDBREAK, DT_NOPREFIX, DT_EXPANDTABS, DT_CALCRECT, ScreenToClient,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -313,6 +314,12 @@ pub struct App {
     mirror_target_h: std::sync::atomic::AtomicU32,
     /// 是否已有一条待处理的投屏重绘消息（合并帧通知，避免消息队列被刷爆导致鼠标键盘无响应）
     mirror_notify_pending: std::sync::atomic::AtomicBool,
+    /// 滚轮累计量（以「档」为单位，1 档 = 120）：精确触控板的小增量先攒够再发
+    wheel_acc: Mutex<f64>,
+    /// 进入投屏页前的窗口矩形 + 是否最大化（离开投屏页时恢复原大小）
+    saved_win: Mutex<Option<(RECT, bool)>>,
+    /// 新投屏流开始（手机屏幕尺寸已知）：等 UI 线程把窗口调成手机屏幕比例
+    mirror_fit_pending: std::sync::atomic::AtomicBool,
 }
 
 /// 一帧手机投屏：解码后的 BGRA 像素（w×h×4，自上而下，DIB 原生字节序）。
@@ -412,6 +419,9 @@ impl App {
             mirror_target_w: std::sync::atomic::AtomicU32::new(0),
             mirror_target_h: std::sync::atomic::AtomicU32::new(0),
             mirror_notify_pending: std::sync::atomic::AtomicBool::new(false),
+            wheel_acc: Mutex::new(0.0),
+            saved_win: Mutex::new(None),
+            mirror_fit_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1138,6 +1148,10 @@ impl App {
         self.mirror_state.store(2, Ordering::Relaxed);
         *self.mirror_gain.lock().unwrap() = 1.0;
         *self.mirror_src.lock().unwrap() = (src_w, src_h);
+        // 手机屏幕尺寸有了：若当前就在投屏页，让 UI 线程把窗口调成手机屏幕比例
+        if src_w > 0 && src_h > 0 {
+            self.mirror_fit_pending.store(true, Ordering::Relaxed);
+        }
         self.clear_mirror_frame();
         self.notify_mirror_ui();
     }
@@ -1242,12 +1256,19 @@ impl App {
     pub fn set_page(&self, page: isize) {
         // 离开投屏页不停止投屏：允许一边看文件列表/日志一边保持手机画面推流，
         // 再点右上角「投屏中」回来即可；只有「停止投屏」按钮或手机端主动停才断。
+        let prev = self.page.load(Ordering::Relaxed);
         self.page.store(page, Ordering::Relaxed);
         self.scroll.store(0, Ordering::Relaxed);
         self.hover.store(-1, Ordering::Relaxed);
         let hwnd = self.hist_hwnd.load(Ordering::Relaxed) as HWND;
         if !hwnd.is_null() {
             unsafe {
+                // 进投屏页：窗口自动切到手机屏幕比例；离开时恢复进投屏页前的大小
+                if page == 2 && prev != 2 {
+                    fit_mirror_window(hwnd, self);
+                } else if page != 2 && prev == 2 {
+                    restore_window_after_mirror(hwnd, self);
+                }
                 layout_search(hwnd, self);
                 refresh_rows(self, hwnd);
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -1540,6 +1561,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_MIRROR => {
             if is_hist {
                 (*app).mirror_notify_pending.store(false, Ordering::Release);
+                // 新投屏流开始（或尺寸变了）：先按手机屏幕比例调窗口；这一帧走整窗重绘
+                if (*app).mirror_fit_pending.swap(false, Ordering::AcqRel) && (*app).page() == 2 {
+                    fit_mirror_window(hwnd, &*app);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                    return 0;
+                }
                 // 投屏页：直接 1:1 BitBlt 最新一帧到画面上，不重画整窗（省掉整窗文字/图形绘制和
                 // 每帧新建整窗兼容位图的开销，输入消息也能及时处理）。尺寸没对齐/没帧时退回整窗重绘。
                 if (*app).page() == 2 && (*app).mirror_state() == 2 && paint_mirror_frame(hwnd, &*app) {
@@ -1575,11 +1602,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let vh = (vid.bottom - vid.top).max(1) as f32;
                         let nx = ((pt.x - vid.left) as f32 / vw).clamp(0.0, 1.0);
                         let ny = ((pt.y - vid.top) as f32 / vh).clamp(0.0, 1.0);
-                        // 滚轮向上 = 内容往上看（dir=up）；向下 = 往下翻
-                        let dir = if delta > 0 { "up" } else { "down" };
-                        (*app).send_input(&format!(
-                            "{{\"op\":\"scroll\",\"x\":{nx:.4},\"y\":{ny:.4},\"dir\":\"{dir}\"}}"
-                        ));
+                        // 滚轮量累加成「档」（1 档 = 120）：精确触控板的小增量攒够 0.45 档才发一次，
+                        // 一次最多 3 档；手机端每档只滚 ~4.5% 屏高且抬手前停住，避免长页面被甩飞
+                        let notches = {
+                            let mut acc = (*app).wheel_acc.lock().unwrap();
+                            let dv = delta as f64 / 120.0;
+                            if *acc != 0.0 && acc.signum() != dv.signum() {
+                                *acc = 0.0;
+                            }
+                            *acc += dv;
+                            let mag = acc.abs();
+                            if mag >= 0.45 {
+                                let k = (mag.round() as i32).clamp(1, 3);
+                                *acc -= k as f64 * acc.signum();
+                                k
+                            } else {
+                                0
+                            }
+                        };
+                        if notches > 0 {
+                            // 滚轮向上 = 内容往上看（dir=up）；向下 = 往下翻
+                            let dir = if delta > 0 { "up" } else { "down" };
+                            (*app).send_input(&format!(
+                                "{{\"op\":\"scroll\",\"x\":{nx:.4},\"y\":{ny:.4},\"dir\":\"{dir}\",\"n\":{notches}}}"
+                            ));
+                        }
                     }
                     return 0;
                 }
@@ -1598,7 +1645,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             if is_hist && (*app).page() == 2 {
-                // 投屏页不需要列表 hover；拖动位置由 TIMER_MIRROR_DRAG 定时采样发送（~60Hz），这里什么都不做
+                // 投屏页：按住拖动时直接跟着鼠标事件发 move（6ms 节流，约 160Hz 上限），
+                // 不再等 ~15.6ms 的系统定时器节拍，拖动延迟更小；TIMER_MIRROR_DRAG 只做兜底采样
+                if (*app).mirror_state() == 2 {
+                    let pt = POINT {
+                        x: (((lp & 0xFFFF) as i16) as i32),
+                        y: (((lp >> 16) & 0xFFFF) as i16) as i32,
+                    };
+                    let send = {
+                        let mut g = (*app).mirror_down.lock().unwrap();
+                        match g.as_mut() {
+                            Some(d) => {
+                                let dx = (pt.x - d.sent.x) as i64;
+                                let dy = (pt.y - d.sent.y) as i64;
+                                if (dx * dx + dy * dy) >= 1 && d.at.elapsed().as_millis() >= 6 {
+                                    d.sent = pt;
+                                    d.at = Instant::now();
+                                    let mut rc: RECT = std::mem::zeroed();
+                                    GetClientRect(hwnd, &mut rc);
+                                    let vid = mirror_video_rect(&*app, rc.right, rc.bottom);
+                                    Some(mirror_json_xy("move", &vid, pt))
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(json) = send {
+                        (*app).send_input(&json);
+                    }
+                }
                 return 0;
             }
             if is_hist
@@ -4500,6 +4577,94 @@ unsafe fn show_tray_menu(hwnd: HWND, _app: &App) {
     if cmd != 0 {
         PostMessageW(hwnd, WM_COMMAND, cmd as usize, 0);
     }
+}
+
+/// 进入投屏页：把窗口调成手机屏幕比例（高取工作区约 88%，宽按手机宽高比换算），
+/// 居中放到当前显示器；离开投屏页时恢复原来的窗口矩形（见 restore_window_after_mirror）。
+unsafe fn fit_mirror_window(hwnd: HWND, app: &App) {
+    let Some((fw, fh)) = app.mirror_dims() else {
+        return;
+    };
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    let mut wr: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return;
+    }
+    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    let placed = GetWindowPlacement(hwnd, &mut wp) != 0;
+    let was_max = placed && wp.showCmd == SW_SHOWMAXIMIZED as u32;
+    let normal = if placed { wp.rcNormalPosition } else { wr };
+    {
+        let mut saved = app.saved_win.lock().unwrap();
+        if saved.is_none() {
+            // 只记第一次进投屏页前的正常窗口矩形（投屏中切去别的页再回来不覆盖）
+            *saved = Some((normal, was_max));
+        }
+    }
+    if was_max {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    let mon = windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let has_mi = windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi) != 0;
+    let (work_w, work_h) = if has_mi {
+        (mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top)
+    } else {
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    // 客户区高 = 工作区 88%；视频区高 = 客户区高 - 96（标题 84 + 底部 12），
+    // 客户区宽 = 视频宽（按手机宽高比）+ 32（左右各 16 留白），最窄 560 保证标题栏胶囊/底部按钮放得下
+    let ch = ((work_h as f64 * 0.88) as i32).clamp(560, (work_h - 48).max(560));
+    let video_h = (ch - 96).max(64) as i64;
+    let cw = (video_h * fw as i64 / fh as i64 + 32)
+        .clamp(560, (work_w as i64 * 60 / 100).max(560)) as i32;
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    AdjustWindowRectEx(&mut r, style, 0, 0);
+    let ww = r.right - r.left;
+    let wh = r.bottom - r.top;
+    let (wx, wy) = if has_mi {
+        (
+            mi.rcWork.left + ((work_w - ww) / 2).max(0),
+            mi.rcWork.top + ((work_h - wh) / 2).max(0),
+        )
+    } else {
+        (0, 0)
+    };
+    SetWindowPos(hwnd, ptr::null_mut(), wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout(hwnd);
+}
+
+/// 离开投屏页：恢复进投屏页之前的窗口大小（原来是最大化就重新最大化）。
+unsafe fn restore_window_after_mirror(hwnd: HWND, app: &App) {
+    let saved = app.saved_win.lock().unwrap().take();
+    let Some((rect, was_max)) = saved else {
+        return;
+    };
+    let w = (rect.right - rect.left).max(320);
+    let h = (rect.bottom - rect.top).max(240);
+    SetWindowPos(
+        hwnd,
+        ptr::null_mut(),
+        rect.left,
+        rect.top,
+        w,
+        h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    if was_max {
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    }
+    layout(hwnd);
 }
 
 unsafe fn show_history(app: &App) {
